@@ -575,6 +575,27 @@ reproducers were run with the in-tree build (`build/bin/clang`, `build/bin/opt`,
    integer difference, "not equal" under `!=`, and "equal" under integer
    arithmetic. `-O0` is consistent.
 
+5. **The fold is lifetime-blind.** The following function (two allocas with
+   fully *overlapping* `lifetime.start`/`end` regions, no escapes) is folded by
+   `opt -passes=instsimplify` to `ret i1 false`:
+
+   ```llvm
+   %a = alloca i32
+   %b = alloca i32
+   call void @llvm.lifetime.start.p0(ptr %a)
+   call void @llvm.lifetime.start.p0(ptr %b)
+   %c = icmp eq ptr %a, %b
+   call void @llvm.lifetime.end.p0(ptr %a)
+   call void @llvm.lifetime.end.p0(ptr %b)
+   ret i1 %c        ; => ret i1 false
+   ```
+
+   Folding to `false` here is the *language-correct* outcome (both objects are
+   live), but the same code path is used for disjoint lifetimes, where it is
+   only correct if storage is never reused. The predicate does not read any
+   lifetime information, which is the structural defect: the fold cannot be
+   conditioned on the liveness relation even in principle.
+
 These confirm the three core mechanisms (InstSimplify fold, integer
 consistency, StackColoring merging) are all still present and observable with
 the default optimization pipeline of this checkout.

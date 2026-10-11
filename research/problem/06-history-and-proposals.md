@@ -200,7 +200,7 @@ meta-arguments.
   false" (the Rust analogue of #34450), P-low, with RalfJung's consistency
   criterion.
 
-### 2025–2026: restrictions, poison semantics, new stack constructs, provenance model
+### 2024–2026: restrictions, poison semantics, standards movement, new stack constructs, provenance model
 
 - **2024-03, WG21** — CWG 2822 "Side-effect-free pointer zap" accepted as a DR:
   the C++20 [basic.stc]/4 "invalid pointer values" paragraph is replaced by a
