@@ -205,7 +205,12 @@ MemorySSA, GVN, LICM, etc. treat the markers as barriers/kills in ways that
 suppress or enable folding; a replacement must have explicit clobber/kill
 semantics that these clients can query. The 2025–2026 bugs (#194940: MDA
 ignoring may-alias lifetime intrinsics; #132952: GVN load PRE above start)
-show both directions.
+show both directions. A subtler example is #53978 (2022, open): the *only*
+difference between two IR versions of a Rust function is where the
+`lifetime.end` of a temporary occurs, and one version optimizes to `false`
+while the other does not — the marker position changes the CFG shape enough to
+defeat CorrelatedValuePropagation. Marker placement is therefore part of the
+optimization interface even when the markers are not themselves optimized.
 
 ## 5.4 Copy/memset elimination across lifetime boundaries (MemCpyOpt)
 
@@ -220,9 +225,13 @@ pub fn test_func() { let x = foo(); test::black_box(x); }
 Historically, `%x` and the temporary `%arg` were two allocas with abutting
 lifetimes, so `memset(%arg); memcpy(%x, %arg)` could not be simplified into one
 `memset`. The resolution: "LLVM MemCpyOpt was taught to extend allocation
-lifetime when necessary to perform optimization" (tmiasko, 2025). Note: this
-requires that extending a lifetime is legal, i.e. lifetime markers are not
-hard constraints in that direction. The opposite direction (shrinking use
+lifetime when necessary to perform optimization" (tmiasko, 2025). The same
+problem was reported by Björn Steinbrink for Rust in 2015 (Discourse t/35591:
+"I made the lifetime regions as small as possible, and sometimes an alloca
+starts its lifetime too late for the optimization to happen"), with the fix
+"Optionally extend alloca lifetimes to allow for callslot optimization"
+(D7984). Note: this requires that extending a lifetime is legal, i.e. lifetime
+markers are not hard constraints in that direction. The opposite direction (shrinking use
 ranges in StackColoring) is where the bugs come from. A new model must say
 which direction of lifetime change is allowed:
 - markers as *permissions* to reuse may be moved/shrunk by the optimizer

@@ -108,7 +108,7 @@ int f(void) {
 ```
 
 Because the two arrays have disjoint lifetimes, A2 lets `y` reuse `x`'s stack
-slot, so `u == v == 0` is the natural run-time result. But if the compiler
+slot, so `u == v` being true is the natural run-time result. But if the compiler
 chooses to compare *pointers* to `x` and `y` while both are live (e.g. because
 the code was reordered or because the program uses the addresses before the
 scopes end), A1 says they must be unequal. The two rules disagree about the

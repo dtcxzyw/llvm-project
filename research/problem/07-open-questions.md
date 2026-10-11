@@ -23,9 +23,13 @@ Options that appear in the record:
   can be cloned/merged/etc.").
 - **Per live period** (Miri's model: `StorageLive` creates a fresh object;
   each live period is a new allocation with a possibly different address).
-  Problem: the address must remain stable for hoisted address computations
-  (coroutines require it: Chuanqi Xu, t/78451); LangRef currently says a
-  second `lifetime.start` "does not change the address of the object".
+  Rust formalized this in the 2024 FCP on rust#99160: `StorageLive` on a live
+  local "implicitly free[s] and then re-allocate[s]" the local, "potentially
+  giving it a new address and resetting its contents to be uninitialized";
+  existing pointers to the old storage are invalidated. Problem for LLVM: the
+  address must remain stable for hoisted address computations (coroutines
+  require it: Chuanqi Xu, t/78451); LangRef currently says a second
+  `lifetime.start` "does not change the address of the object".
 - **Per declaration/scope** (frontend-level identity: distinct source
   variables are distinct objects while both are in scope). This is what C/C++
   and Rust promise (UCG#206), but it is not representable when the source-level
@@ -134,6 +138,18 @@ The current model allows the latter, which no participant defends.
   hoisting address computations across markers becomes invalid.
 - Current LangRef explicitly keeps `icmp`/`ptrtoint` valid on dead objects,
   i.e. LLVM does *not* zap.
+- The C++ standards direction (CWG 2822, accepted 2024; P2414R10/P3347R4/
+  P3790R1) replaced "any other use of an invalid pointer has
+  implementation-defined behavior" with a *contextual-validity* rule, and
+  defines invalid-pointer loads as materializing the pointer's value
+  representation ("prospective pointer values") for atomics/volatile, with a
+  hashable `ptr_bits<T>` proposal whose hash is consistent with `<=>`. C23
+  moved the other way: using a pointer after the object's lifetime ends is
+  explicitly UB (6.2.4p2, Annex J.2). WG14 TS 6010 proposes a storage-instance
+  `kill` model whose normative text requires equality operands to be valid
+  while its model annex permits liveness-independent equality — an internal
+  contradiction (see the language digest). So even the standards do not have
+  a settled answer; both directions exist in current drafts.
 - `#230810` (llubi) revives the question operationally: "Do we allow exposing
   the provenance of a dead object? … when a stack object is exposed and
   lifetime.start renews it, can we still access it via inttoptr?" dtcxzyw's

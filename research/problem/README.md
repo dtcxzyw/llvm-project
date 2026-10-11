@@ -88,12 +88,28 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
   `work/deep-research/`) all issues linked from or to LLVM #45725, plus the
   results of systematic GitHub searches for related terms (`lifetime
   intrinsics`, `stack coloring`, `alloca icmp`, `distinct addresses`,
-  `stackcoloring-lifetime-start-on-first-use`, etc.).
+  `stackcoloring-lifetime-start-on-first-use`, etc.). The full source list is
+  `08-sources.md`; raw issue dumps (body + all comments) are in
+  `work/deep-research/notes/`.
 - Read the current LangRef, verifier, and the implementations of InstSimplify,
   InstCombine, StackColoring, DSE, GVN/PRE clients and related passes in this
   checkout, plus the git history of the relevant semantic decisions
   (2013 foldAllocaCmp, 2016 lifetime-start-on-first-use, 2021 LangRef lifetime
   specification, 2025 `#149310`/`#150248`, 2025 `#157852`).
-- Collected language-level rules (C11/C23, C++20, Rust/Miri) and community
-  discussions (LLVM Discourse, Rust Internals, GCC Bugzilla); see the platform
-  digests referenced in `08-sources.md`.
+- Collected external platform coverage with dedicated searches and
+  quote-level digests (all under `work/deep-research/platforms/`):
+  - LLVM Discourse: 48 threads read in full (semantics debates t/25721,
+    t/44430, t/57244, t/72697, t/91106, …), `discourse-llvm.md`;
+  - Rust community: Rust Internals (the 2015 "Comparing dangling pointers"
+    thread), users forum, UCG issues, r/rust, GCC Bugzilla,
+    `rust-community.md`;
+  - language rules: C99–C23, C++20/C++29 working drafts (incl. CWG 2822),
+    WG14 TS 6010, Rust Reference/std/Miri, GCC `-fstack-reuse`,
+    `language-rules.md`;
+  - LLVM Zulip and the llvm-dev mailing-list archives: coverage is recorded in
+    `zulip-llvm.md` (Zulip is not publicly readable end-to-end; the digest
+    states exactly what was and was not accessible).
+- Known coverage limits: Phabricator reviews (D18827, D93376, D94002, D74094,
+  …) were not read directly, only as quoted in the issues/discourse digests;
+  the Rust Zulip is not publicly searchable; live `alive2.llvm.org` links were
+  not re-run (they are cited as reported).

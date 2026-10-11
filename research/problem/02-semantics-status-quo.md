@@ -169,8 +169,9 @@ around.
   equality comparisons, each such comparison that uses the alloca in only one
   operand is folded to "not equal"; comparisons of two offsets of the alloca
   are ignored. Folding *all* of them at once is the consistency strategy: the
-  comment says the "single-comparison-use condition ensures that we're
-  trivially folding all comparisons against the alloca consistently."
+  pass collects every equality comparison and rewrites them together ("we
+  only fold when … keeping the act consistent", since f1f36517b7c6 in 2015;
+  generalized to multiple comparisons by nikic in 2023, D144492).
   #34450 attacks this: a single syntactic use can execute many times (loop) or
   compare against many values; the consistency argument only works for
   straight-line single-evaluation code. (The known reproducer stopped

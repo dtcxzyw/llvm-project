@@ -141,7 +141,20 @@ non-equal … We have to construct a different proof to simplify value
 comparisons" — and the existing proof comment in InstructionSimplify "isn't
 considering stack coloring as it currently exists in LLVM."
 
-### A6. LLVM #34450 (aqjune, 2017) + rust#130388 (RalfJung, 2024): comparing
+### A6. `ptrtoint` results stored and compared while the `icmp` is folded
+(LLVM #60696, 2023, closed as duplicate)
+
+The Rust #107975 reduced IR (JakobDegen): two `<16 x i8>` allocas `%v`/`%v1`
+with disjoint lifetimes; their addresses are `ptrtoint`ed and stored into an
+`sret` structure, and `icmp eq` of the two pointers is also stored. InstCombine
+folds the `icmp` to `false` while the `ptrtoint` values are kept and will be
+equal at run time. Note this fold comes from InstSimplify's
+`haveNonOverlappingStorage` (not `foldAllocaCmp`): it ignores escapes and
+lifetimes entirely, unlike `foldAllocaCmp` which at least requires no escape.
+The reporter's summary: "Now you have two numerically equal integers that icmp
+says are not the same."
+
+### A7. LLVM #34450 (aqjune, 2017) + rust#130388 (RalfJung, 2024): comparing
 against *all* possible addresses folds to `false`
 
 ```c++
@@ -352,7 +365,22 @@ which moves code has to be aware of that, and we have a problem which is
 current context-free which must become context-sensitive." Status: open; the
 spec was adjusted (poison loads), the store-promotion check is still missing.
 
-### C5. The comparison result depends on which pass sees which form
+### C5. MemCpyOpt inserts a `lifetime.end` inside a loop (#66403, 2023, open)
+
+`MemCpyOptimizer` merges allocas and inserts `lifetime.end` at the
+post-dominator of all uses; when the copies are inside a loop, the end lands in
+the loop body ("BAD BAD BAD BAD" in the report), so the next iteration uses an
+alloca whose lifetime has ended. khei4's analysis: "(1) merging `b` with
+`tmp.ref` removes last `lifetime.end` for `b`, because no post-dominators
+exist with the bailing out branch; (2) merging `tmp.ref`, with `tmp.ref5` by
+widening the `tmp.ref5`'s lifetime, inserts `lifetime.end` to the
+post-dominator of all uses, which is in the loop." The proposed fix needs loop
+and post-dominator reasoning ("we can insert `lifetime.end` for all the last
+uses for each execution path"). Same family as C1–C4: marker placement is
+semantic, and the passes that must rewrite markers do not have the analysis to
+do it correctly.
+
+### C6. The comparison result depends on which pass sees which form
 
 Several of the above ("swap the marker and the cmp", "add/remove a print",
 "inline or not") are examples of the same meta-problem: correctness of the
@@ -451,9 +479,11 @@ runtime correctness models (GC frames).
   InstructionSimplify ("This is incorrect, see PR54002 … requires that *all*
   comparisons to that address be false, which InstSimplify cannot guarantee")
   is the malloc analogue of the alloca consistency problem.
-- **bz52570** ("Invalid codegen when comparing pointer to one past the end and
-  then dereferencing that pointer", mentioned in #45725): the
-  one-past-the-end adjacency rule (C11 6.5.9p6) vs. LLVM's address model.
+- **bz52570 / #51912** ("Invalid codegen when comparing pointer to one past the
+  end and then dereferencing that pointer", mentioned in #45725): the
+  one-past-the-end adjacency rule (C11 6.5.9p6) vs. LLVM's address model; a
+  pointer can be both one-past-the-end of `x` and the address of `y`, so
+  replacing all uses of `p` by `x+1` after the comparison is wrong.
 - **#43687** (LLVM, integer/memcmp variants, Class A5) and **#13879**
   ("Miscompiled one-past-the-end pointer comparison").
 - **bz47090 / #45725 comment 5**: `icmp` of `unnamed_addr` function pointers is

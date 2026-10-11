@@ -120,6 +120,12 @@ More precisely, the model must make the following agree at every program point:
 `icmp eq` of pointers, `ptrtoint`/`inttoptr` round trips, arithmetic on the
 resulting integers, byte-level copies of the address (`memcpy`/`memcmp`), and
 address observations through globals or opaque calls (#43687, #107975).
+A related trap: alias analysis is *not* a source of equality facts. Ralf Jung,
+UCG#390: "aliasing is actually only loosely related to pointer equality. (For
+that reason, LLVM cannot use `noalias` to optimize ptr equality tests.)" The
+current `IsNoAliasCall`/`isAllocDisjoint` reasoning is about disjoint storage
+(sound for accesses) and is only usable for equality because of the "live
+allocations are disjoint" language rule.
 
 ### C3. "Lifetime" must be prescriptive, not merely informational, if it is to
 carry the reuse guarantee
@@ -273,23 +279,58 @@ out of the static model but must not break
 
 - **C**: jumping into a scope over its initialization is legal (6.2.4,
   #28641) and computed `goto` cannot always be given markers; C23 6.2.4p8 says
-  objects with temporary lifetime "need not have a unique address".
-- **C++**: `sret` arguments are not always `nocapture` (NRVO, linkonce_odr),
-  which is why the unescaped-alloca fold cannot be replaced by inference
-  (nikic in rust#107975); after C++20 [basic.stc]/4, pointers to dead storage
-  are invalid values, "any other use ... has implementation-defined behavior",
-  which gives the implementation latitude but requires *some* deterministic
-  story for hashing/comparison (`std::set`-of-addresses idioms).
+  objects with temporary lifetime "may not have a unique address". C11/C17
+  6.2.4p2: a pointer value "becomes indeterminate when the object it points to
+  (or just past) reaches the end of its lifetime"; C23 makes using such a
+  pointer after the object's lifetime ends *explicitly* UB. Footnote 33: the
+  object "has a constant address" during its lifetime — hence comparing two
+  *live* objects must reflect distinct addresses, and comparing a dead pointer
+  has no defined answer in C.
+- **C++**: the C++20 rule (pointers to dead storage are "invalid pointer
+  values"; indirection UB; "any other use has implementation-defined
+  behavior") was *replaced* by **CWG 2822 "Side-effect-free pointer zap"**
+  (accepted as a DR in March 2024): a pointer is "valid in the context of an
+  evaluation E" if it points to/into an object whose storage duration has not
+  ended at E; indirection through an invalid pointer is UB; boolean
+  conversion, additive, relational and equality operations on an invalid
+  pointer are *implementation-defined* and produce the pointer's value
+  representation. WG21 is moving toward "prospective pointer values" for
+  atomic/volatile accesses on invalid pointers (P2414R10, reported into
+  C++29) and a hashable bit-representation class (P3347R4, P3790R1's
+  `ptr_bits<T>` whose hash is consistent with `<=>`). This matters because it
+  shows the standards direction is *away* from non-deterministic comparison
+  and toward "the bits are stable, equality is address-based for live
+  objects". Also: `sret` arguments are not always `nocapture` (NRVO,
+  linkonce_odr), which is why the unescaped-alloca fold cannot be replaced by
+  inference (nikic in rust#107975); the C-side allocated-storage rule
+  (7.22.3p1 "disjoint from any other object") and C++ [intro.object]/9
+  ("distinct addresses and occupy disjoint bytes of storage", modulo the
+  as-if footnote for unobservable cases) are the sources of the
+  "live objects are distinct" requirement.
+- **WG14 TS 6010** (N2676, "A Provenance-aware Memory Object Model for C";
+  the pointer-zap papers are N2369/N2443, with WG21 counterpart P1726R5):
+  proposes a storage-instance model with `kill` (lifetime end), provenance,
+  and abstract addresses that are unique/constant during a lifetime; the
+  normative text requires equality operands to be valid, while the
+  model annex permits liveness-independent equality — an internal
+  contradiction in the current draft (see the language digest). This is the
+  closest C standards work to the problem.
 - **Rust**: safe code may compare dangling pointers and must get a consistent
-  answer; MIR `StorageLive`/`StorageDead` semantics (since PR #126154):
-  `StorageLive` on a live local is equivalent to `StorageDead; StorageLive`
-  ("refresh"; address may change), `StorageDead` on a dead local is allowed,
-  returning with live locals is allowed; the rustc implementation is
-  currently the *de facto* spec and has known gaps (rust#158231: MIR passes
-  break the invariant). `StorageRefresh` (recycling storage after a move,
-  rust#61849) is wanted but not implemented. Locals are not guaranteed to
-  live on the stack (UCG#312) but *are* guaranteed distinct addresses while
-  live if non-zero-sized (UCG#206).
+  answer; std docs state comparison ignores provenance and addresses are
+  integers ("there is always a coherent answer, even if the pointers are
+  dangling or from different provenances"); `ptr::eq` and address-keyed
+  hashing are defined. MIR `StorageLive`/`StorageDead` semantics (since PR
+  #126154): `StorageLive` on a live local is equivalent to
+  `StorageDead; StorageLive` ("refresh"; address may change), `StorageDead` on
+  a dead local is allowed, returning with live locals is allowed; the rustc
+  implementation is currently the *de facto* spec and has known gaps
+  (rust#158231: MIR passes break the invariant). `StorageRefresh` (recycling
+  storage after a move, rust#61849) is wanted but not implemented. Locals are
+  not guaranteed to live on the stack (UCG#312, "resolved in the negative" in
+  2023: "We expect to not make this guarantee as it precludes a lot of
+  important optimizations") but *are* guaranteed distinct addresses while
+  live if non-zero-sized (UCG#206). Address stability across two live periods
+  of one local is *not* guaranteed (UCG#15 still open).
 - **Julia**: GC frame liveness is modeled with allocas; stack coloring must
   not merge live allocas or GC roots break (JuliaLang/julia#62369).
 - **Swift/ObjC**: ARC lifetimes and cleanup code rely on the same intrinsics
@@ -327,6 +368,23 @@ out of the static model but must not break
   alloca merging cost only +0.02% stack on the test-suite *because* lifetime
   markers took over" (t/41975); GCC's `-fstack-reuse` behavior as the
   cross-compiler baseline (#43598, #109204).
+
+### C14. Stack and heap must not diverge more than the model intends
+
+- hanna-kruppe (Rust Internals 5399, 2017): "the reason why stack and heap
+  memory should be the same in this regard is that all memory should be
+  interchangeable … I want to choose how I allocate memory … not by language
+  lawyering about UB."
+- Ralf Jung: "my personal view of the stack is that it's just an optimization:
+  Really, we could allocate every local variable on the heap individually …
+  doing this with a stack discipline is just a lot more efficient."
+- The 2026 Allocator Provenance Model (t/91106) makes address identity an
+  explicit `allockind` property for heap; if the stack model invents a
+  different rule, the two must at least be describable in the same framework.
+- Practical consequences: heap-to-stack transformations (Attributor) and
+  stack-to-heap transformations (alloca lowering on platforms without a
+  stack, Sanjoy Das t/52381) must remain legal, and the "escaping" rules for
+  both must match.
 
 ## 4.3 Constraints implied by "expected solution must express X"
 

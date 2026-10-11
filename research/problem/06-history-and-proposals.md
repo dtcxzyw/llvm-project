@@ -52,12 +52,37 @@ meta-arguments.
   pointers to identified objects like allocas from ptrtoint."
 - **2014-11, Discourse t/34243 / t/33018** — clang experiments: enabling
   lifetime markers for unnamed temporaries/small objects caused bootstrap
-  miscompiles; Arnaud calls it "a lurking bug today in-tree". The 32-byte
-  threshold in clang comes from this era.
+  miscompiles; Arnaud calls it "a lurking bug today in-tree, and changing the
+  size threshold for marker insertion is enough to trigger it". The 32-byte
+  threshold in clang comes from this era. The thread also contains the
+  per-path reading of the original semantics (Philip Reames: "The lifetime
+  markers segment the path into live, and dead regions, but only on that
+  specific path"), Reid Kleckner's loop unrolling `{end, use, end}` examples,
+  Nick Lewycky's multi-start questions, and Chandler Carruth's constraint
+  that lifetime handling must not depend on "where the memory comes from"
+  ("We could reasonably want to do stack-to-heap or heap-to-stack changes …
+  those should be totally orthogonal to managing lifetimes") — a position
+  that the eventual 2020 alloca-only restriction (`#149310`) directly
+  reverses.
+- **2015-02, Discourse t/35591** — Björn Steinbrink's Rust experience: "I
+  made the lifetime regions as small as possible, and sometimes an alloca
+  starts its lifetime too late for the [memcpy] optimization to happen"; the
+  proposed fix, "Optionally extend alloca lifetimes to allow for callslot
+  optimization" (D7984), was eventually realized by MemCpyOpt extending
+  lifetimes years later. Requirement surfaced: marker placement is a
+  trade-off — tight regions enable reuse but disable other optimizations.
 - **2015-09, Discourse t/38305** — "Comparing stack addresses and function
   args": Majnemer's `byval`/local coalescing example; preames' D13358
   ("unguessable allocas"); Hal Finkel's consistency requirement; Dan Gohman:
   "icmp folding shouldn't consult alias analysis".
+- **2015-10-07, commit f1f36517b7c6 (Hans Wennborg)** — `foldAllocaCmp`
+  introduced: "InstCombine: Fold comparisons between unguessable allocas and
+  other pointers". The commit message already contains the consistency
+  problem: "The tricky part is keeping the act consistent: if we fold p == &x
+  to false in one place, we must make sure to fold any other comparisons based
+  on those pointers similarly. To ensure that, we only fold when &x is
+  involved [in a single comparison]"; nikic's 2023 change
+  (a75974516903, D144492) folds all comparisons at once instead.
 - **2016, D18827 (commit 879ad8fa9998)** — StackColoring's forward dataflow
   and `stackcoloring-lifetime-start-on-first-use=true` (the behavior behind
   #132085) is introduced by Than McIntosh to "increase the number of stack
@@ -92,6 +117,12 @@ meta-arguments.
   prompt from Eli Friedman's #33896 comment 99 ("icmp is defined to just take
   the raw pointer bits as an integer … If some transform isn't consistent with
   this, please file a bug").
+- **2020-08, #46434 (bugzilla 47090)** — the `unnamed_addr` function-pointer
+  analogue: `icmp` of two unnamed functions gives inconsistent results
+  (folded to false once, merged to the same address later). Fixed in October
+  2020 with commits d751f86/38399ced95b by enforcing a consistent choice (a
+  merge decision that is made once). Shows LLVM *can* implement "may or may
+  not be equal, but consistently" — for globals/functions.
 - **2020-06** — Alive2's model discussion in the issue: allocas with markers
   are allocated at `lifetime.start`, block ids, no two live allocas overlap,
   comparisons of non-overlapping-lifetime allocas may be either result. Miri's
@@ -170,6 +201,22 @@ meta-arguments.
   criterion.
 
 ### 2025–2026: restrictions, poison semantics, new stack constructs, provenance model
+
+- **2024-03, WG21** — CWG 2822 "Side-effect-free pointer zap" accepted as a DR:
+  the C++20 [basic.stc]/4 "invalid pointer values" paragraph is replaced by a
+  contextual-validity rule in [basic.compound]; invalid-pointer equality is
+  implementation-defined (value representation), not "any other use".
+  Follow-ups in the C++29 cycle: P2414R10 (atomics/volatile "prospective
+  pointer values"), P3347R4 (tighten IDB), P3790R1 (hashable `ptr_bits<T>`).
+  The standards direction is toward stable bit representations and
+  address-based equality for live objects, away from non-determinism.
+- **2024–2026, WG14 TS 6010** — the provenance-aware memory-object-model TS
+  (N2676; zap papers N2369/N2443 with WG21 counterpart P1726R5): storage
+  instances, provenance, `kill` at lifetime end, abstract addresses that are
+  unique and constant during a lifetime; the normative text requires `==`
+  operands to be valid while the normative-annex model permits
+  liveness-independent equality (an unresolved internal contradiction per the
+  language digest).
 
 - **2025-03, #131927 / #132085** — tmiasko's pair of structural issues:
   InstCombine's empty-pair removal changes behavior; StackColoring merges

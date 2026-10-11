@@ -125,10 +125,12 @@ gitignored `work/` directory).
 
 - **llvm-bugzilla-archive#46380** — same text as #45725; contains the Alive2
   semantics comments (aqjune) quoted in rust#42371.
-- **llvm-bugzilla-archive#47090** — `icmp` gives inconsistent results for
-  unnamed functions (closed; "chosen consistently" rule for `unnamed_addr`).
-- **llvm-bugzilla-archive#52570** — invalid codegen comparing a
-  one-past-the-end pointer and dereferencing it.
+- **llvm-bugzilla-archive#47090** / **llvm/llvm-project#46434** — `icmp`
+  gives inconsistent results for unnamed functions (closed; fixed in Oct 2020
+  by enforcing a consistent merge choice for `unnamed_addr`).
+- **llvm-bugzilla-archive#52570** / **llvm/llvm-project#51912** — invalid
+  codegen comparing a one-past-the-end pointer and then dereferencing it
+  (open); the C11 adjacency rule vs. LLVM provenance.
 
 ## 8.3 Rust
 
@@ -190,15 +192,34 @@ gitignored `work/` directory).
 - **C11 N1548 6.5.9p7 / C23 N3096 6.2.4p8** — pointer comparison and
   temporary-lifetime rules ("need not have a unique address").
 - **C++20 [basic.stc]/4** — invalid pointer values at end of storage duration;
-  "any other use … implementation-defined".
+  "any other use … implementation-defined" — **superseded by CWG 2822**
+  "Side-effect-free pointer zap" (accepted as a DR, 2024-03): contextual
+  validity in [basic.compound]/6; invalid-pointer indirection UB, boolean/
+  relational/equality operations implementation-defined.
 - **C++ CWG 1338** — storage returned by `new` is disjoint from other
   accessible objects (quoted in #21930).
-- **WG14 n2676** (TS) and related papers — pointer lifetime-end zap
-  ("PNVI"-style provenance model); relevant for the C-side rules on dead
-  pointers.
+- **C++ P1726R5** — "Pointer lifetime-end zap and provenance, too" (the
+  best survey of which algorithms depend on comparing/hashing pointers to
+  lifetime-ended objects); **P2414R10** — atomics/volatile "prospective
+  pointer values" for invalid pointers (reported voted into C++29);
+  **P3347R4** — tighten implementation-defined behavior for invalid
+  pointers; **P3790R1** — `ptr_bits<T>` bag-of-bits pointer class with
+  hash consistent with `<=>`. Direction: stable value representations,
+  address-based equality for live objects.
+- **C DR 260** — the WG14 discussion of provenance vs. same-address,
+  non-overlapping lifetimes.
+- **WG14 N2676 / TS 6010** ("A Provenance-aware Memory Object Model for C")
+  and the pointer-zap papers **N2369/N2443** — storage instances, `kill`,
+  abstract addresses; normative/informative contradiction on comparisons of
+  dead pointers. (The earlier line in this file that called N2676 "the zap
+  paper" was wrong; corrected here.) A validated test corpus for the model
+  exists (Cerberus PNVI* tests, N2676 §A.7).
 - **OOPSLA 2018 paper 10.1145/3276495** — "Reconciling high-level
   optimizations and low-level code in LLVM" (the two-block allocation model
   quoted in Discourse t/57244).
+- **Language-level rules digest** with verbatim citations:
+  `work/deep-research/platforms/language-rules.md` (C99/C11/C17/C23, C++20/
+  C++29 drafts, WG14 TS, Rust Reference/std/Miri, GCC, test corpora).
 
 ## 8.5 Discourse threads (LLVM)
 
