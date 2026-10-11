@@ -60,7 +60,44 @@ lifetimes (when optimizations like inlining clone code), the separate lifetimes
 have the same provenance and the same address"). Any design must either split
 allocas at inlining time or represent the multiple lifetimes per allocation.
 
-### 5.1.3 Frontend gap: temporaries
+### 5.1.3 Merging locals at the source/MIR level (Rust)
+
+The Rust opsem discussion (UCG#206, JakobDegen 2022) lists three optimizations
+that a "distinct live locals" guarantee would enable or forbid:
+
+```rust
+// (1) reuse the slot of x after x's last use
+let mut x = 5;
+foo(&x);
+x = 10;          // last use of x
+let y = 5;
+foo(&y);         // can x and y share the slot?
+
+// (2) merge x and y entirely
+let x = 5;
+let y = 5;
+foo(&x, &y);     // may x and y be the same object?
+
+// (3) eliminate the copy through x
+let mut x = input();
+foo(&x);
+x += 10;
+let y = x;       // merge x and y after the update
+bar(&y);
+```
+
+Ralf Jung's position: guarantee distinct addresses for locals that are *live*
+at the same time (which permits (1) and (3), forbids (2) unless the merged
+object is a single allocation); JakobDegen's alternative: no uniqueness at all
+(provenance disambiguates), which permits all three but breaks
+`HashMap<*const T>`-style code. UCG#312 meanwhile decided *not* to guarantee
+that a local lives "on the stack" at all. This is the same design space as the
+C++/C cases above but at a different IR level: a future LLVM representation
+that wants to serve Rust should let the frontend express "these two locals may
+share storage" (or at least not force the frontend into `black_box`-style
+barriers), while keeping address observations consistent.
+
+### 5.1.4 Frontend gap: temporaries
 
 C++ temporaries and C23 temporary-lifetime objects mostly get no markers in
 clang (#43598, #68746, #68747, Discourse t/72144), so they cannot be reused;

@@ -534,7 +534,9 @@ reproducers were run with the in-tree build (`build/bin/clang`, `build/bin/opt`,
      call void @f(i1 false)
    ```
 
-   i.e. the two-observation contradiction is unchanged.
+   i.e. the two-observation contradiction is unchanged. `opt
+   -passes=early-cse` produces the same result (three `f(i1 false)` calls),
+   confirming that the miscompile is not tied to one pass.
 
 2. **#43687 (C, `u == v` vs `u - v`).**
 
@@ -573,7 +575,7 @@ reproducers were run with the in-tree build (`build/bin/clang`, `build/bin/opt`,
    where `eq` is a pure-integer predicate (`x-y == y-x && x-y <= -(uintptr_t)1/2`)
    that is true iff `x == y`. One execution observes the same address, a zero
    integer difference, "not equal" under `!=`, and "equal" under integer
-   arithmetic. `-O0` is consistent.
+   arithmetic. `-O0` is consistent; `-O1` miscompiles in the same way.
 
 5. **The fold is lifetime-blind.** The following function (two allocas with
    fully *overlapping* `lifetime.start`/`end` regions, no escapes) is folded by
