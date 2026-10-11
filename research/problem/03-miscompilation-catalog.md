@@ -563,7 +563,9 @@ reproducers were run with the in-tree build (`build/bin/clang`, `build/bin/opt`,
 
    i.e. with the default first-use semantics, two allocations that the markers
    declare simultaneously live are assigned the same address (exit 1 = the
-   `icmp eq` says "equal").
+   `icmp eq` says "equal"). The same issue's second reproducer, in which a
+   volatile `store i32 42` to one live alloca clobbers another, also still
+   reproduces: `lli ...-on-first-use=0` exits 0, `=1` exits 42.
 
 4. **The C11 integer-arithmetic reproducer (A4).** Compiled with `clang -O2`:
 
