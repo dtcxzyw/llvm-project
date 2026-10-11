@@ -1,0 +1,99 @@
+# Understanding the Alloca / `llvm.lifetime` Semantic Problem
+
+This directory contains a research dossier about the longstanding LLVM semantic
+problem around statically allocated stack variables: the `alloca` instruction
+and the `llvm.lifetime.start` / `llvm.lifetime.end` intrinsics.
+
+The dossier deliberately stops at **understanding the problem**. It does not
+propose a solution. Its purpose is to make it possible to judge candidate
+designs by (a) stating precisely what the current model does and why it is
+self-inconsistent, and (b) cataloguing the optimizations, frontend patterns and
+language rules that any replacement must be able to express.
+
+Primary source data (crawled GitHub issues/PRs, Discourse threads, etc.) is kept
+under `work/deep-research/` (gitignored). This directory holds the durable,
+distilled results.
+
+Status: research snapshot as of October 2026 (LLVM main branch in this
+checkout). Issue numbers are `llvm/llvm-project` issues unless prefixed
+otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
+`rust-lang/unsafe-code-guidelines`, `bz` = `llvm-bugzilla-archive`).
+
+## Executive summary
+
+1. **Two LLVM components assume contradictory things about alloca addresses.**
+   InstSimplify folds `icmp eq` of two distinct allocas to `false`, assuming
+   that distinct live allocations have distinct addresses (this assumption is
+   not written down in LangRef). StackColoring *reuses* the storage of allocas
+   whose live ranges appear disjoint, so two such allocas empirically do have
+   the same address at run time. Both behaviors are "load-bearing": the fold is
+   needed for C++ self-assignment checks through `sret`/NRVO, and coloring is
+   needed for stack size in inlined code. Neither can simply be turned off —
+   see `05-optimizations-to-preserve.md`.
+
+2. **The observable result is self-contradictory behavior in C, C++ and safe
+   Rust**: two equal integers compare unequal, the same comparison evaluated
+   twice yields different results, and `a == b` disagrees with
+   `(uintptr_t)a == (uintptr_t)b`. See `03-miscompilation-catalog.md` for the
+   catalogue of reproductions (LLVM #45725 has a 37-comment history; Rust
+   tracks it as an unsoundness bug in `rust#107975`; GCC has the same bug in
+   GCC PR 119472).
+
+3. **The root cause is a semantic hole, not a single bad transform.** LangRef
+   defines `icmp` on pointers as comparing address bits (`ptrtoaddr`), and
+   `ptrtoint`/integer arithmetic as ordinary integer semantics, but it never
+   defines (a) whether an allocation has an identity beyond its address, (b)
+   which addresses an allocation occupies, (c) when addresses may be reused or
+   re-randomized, or (d) when a pointer value stops being usable. Every pass is
+   free to make its own assumption, and different passes do.
+
+4. **`llvm.lifetime.start/end` cannot be retrofitted with coherent semantics**
+   (consensus position in #45725): understanding the semantics of an alloca
+   requires walking all uses for its markers; the verifier does not enforce, and
+   cannot cheaply enforce, well-formedness; markers can be moved, deleted,
+   duplicated, or hidden from the consumers that rely on them; lifetimes cannot
+   express "this pointer remains comparable until a later point" (which is what
+   `icmp` needs), only "memory accesses are UB outside this region"; and the
+   late backend pass that consumes them *shrinks* the live ranges, so the
+   invariant "overlapping lifetimes ⇒ disjoint addresses" is violated even in
+   code where the markers overlap by construction (#132085).
+
+5. **The expected solution must express at least**: static stack allocation on
+   entry (no stack growth at run time), storage reuse for non-overlapping
+   lifetimes including across inlining, distinct addresses for allocations that
+   are *simultaneously live and observable*, consistency of address bits across
+   all observations (`icmp`, `ptrtoint`, integer arithmetic, memory), and
+   defined interaction with EH, coroutines, sanitizers, and existing IR
+   (upgrade path). The hard part is that "live" must be derivable from the IR
+   *syntactically* (verifier-checkable), stable under optimization, and not
+   dependent on code that may never execute (#169361). See
+   `04-constraints-and-requirements.md`.
+
+## Documents
+
+| File | Contents |
+| --- | --- |
+| `01-problem-statement.md` | The precise problem: the contradictory assumptions, the semantic hole, why "obvious" fixes fail. |
+| `02-semantics-status-quo.md` | What LangRef, the verifier, Alive2/Miri and the relevant passes actually say and do today (LLVM 21/22-era main). |
+| `03-miscompilation-catalog.md` | Every known reproducer class with C/C++/Rust code, expected vs. observed, and which pass interaction causes it. |
+| `04-constraints-and-requirements.md` | The requirement list distilled from the issue discussion, with sources; includes frontend/ABI constraints. |
+| `05-optimizations-to-preserve.md` | Catalogue of optimizations that depend on the current model, with code examples; what breaks if each is removed. |
+| `06-history-and-proposals.md` | Timeline 2009→2026 of the design space, including rejected proposals and the reasons they were rejected. |
+| `07-open-questions.md` | Unresolved semantic questions and the explicit positions of the participants. |
+| `08-sources.md` | Index of every issue/PR/discussion read for this dossier, with one-line relevance notes. |
+
+## How this research was done
+
+- Crawled and read (via the GitHub API, with local caching under
+  `work/deep-research/`) all issues linked from or to LLVM #45725, plus the
+  results of systematic GitHub searches for related terms (`lifetime
+  intrinsics`, `stack coloring`, `alloca icmp`, `distinct addresses`,
+  `stackcoloring-lifetime-start-on-first-use`, etc.).
+- Read the current LangRef, verifier, and the implementations of InstSimplify,
+  InstCombine, StackColoring, DSE, GVN/PRE clients and related passes in this
+  checkout, plus the git history of the relevant semantic decisions
+  (2013 foldAllocaCmp, 2016 lifetime-start-on-first-use, 2021 LangRef lifetime
+  specification, 2025 `#149310`/`#150248`, 2025 `#157852`).
+- Collected language-level rules (C11/C23, C++20, Rust/Miri) and community
+  discussions (LLVM Discourse, Rust Internals, GCC Bugzilla); see the platform
+  digests referenced in `08-sources.md`.
