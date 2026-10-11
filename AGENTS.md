@@ -58,6 +58,13 @@ published website:
 - Temporary files that must be retained longer (downloads, crawled content, etc.) go in the `work/` directory at the repository root; `work/` is gitignored.
 - One-off temporary files go in the default tmp directory (`/tmp/opencode`).
 
+### GitHub API access
+
+- A read-only GitHub token is stored at `work/token` (inside the gitignored `work/` directory).
+- The token must only be consumed programmatically: tooling may read the file and send it as an `Authorization` header to `api.github.com` (and nowhere else).
+- Never print, echo, copy, cat, log, paste, or otherwise expose the token value in any output, file, or commit; never send it to any host other than `api.github.com`.
+- Agents must not read the token contents into their context, even for debugging; if a request fails, diagnose without dumping the credential.
+
 ## Repository Language Rules
 
 - Write all repository content in English and reply to the user in Chinese (中文).
