@@ -50,20 +50,24 @@ meta-arguments.
   the C++ CWG 1338 resolution ("storage disjoint from any other object") and
   the plan to clarify `noalias` returns. rnk: "nobody is allowed to invent new
   pointers to identified objects like allocas from ptrtoint."
-- **2014-11, Discourse t/34243 / t/33018** — clang experiments: enabling
-  lifetime markers for unnamed temporaries/small objects caused bootstrap
-  miscompiles; Arnaud calls it "a lurking bug today in-tree, and changing the
-  size threshold for marker insertion is enough to trigger it". The 32-byte
-  threshold in clang comes from this era. The thread also contains the
-  per-path reading of the original semantics (Philip Reames: "The lifetime
-  markers segment the path into live, and dead regions, but only on that
-  specific path"), Reid Kleckner's loop unrolling `{end, use, end}` examples,
-  Nick Lewycky's multi-start questions, and Chandler Carruth's constraint
-  that lifetime handling must not depend on "where the memory comes from"
-  ("We could reasonably want to do stack-to-heap or heap-to-stack changes …
-  those should be totally orthogonal to managing lifetimes") — a position
-  that the eventual 2020 alloca-only restriction (`#149310`) directly
-  reverses.
+- **2014-11, Discourse t/34243 / t/33018 + llvm-dev "lifetime.start/end
+  clarification" (Arnaud de Grandmaison, 2014-11-04)** — clang experiments:
+  enabling lifetime markers for unnamed temporaries/small objects caused
+  bootstrap miscompiles; Arnaud calls it "a lurking bug today in-tree, and
+  changing the size threshold for marker insertion is enough to trigger it".
+  The mailing-list post is the original of the #28641 case: "What is supposed
+  to happen when a 'lifetime.end size, ptr' is not matched with a
+  'lifetime.start size, ptr'? … today's implicit assumption may be broken at
+  any time." The 32-byte threshold in clang comes from this era. The thread
+  also contains the per-path reading of the original semantics (Philip
+  Reames: "The lifetime markers segment the path into live, and dead regions,
+  but only on that specific path"), Reid Kleckner's loop unrolling
+  `{end, use, end}` examples, Nick Lewycky's multi-start questions, and
+  Chandler Carruth's constraint that lifetime handling must not depend on
+  "where the memory comes from" ("We could reasonably want to do
+  stack-to-heap or heap-to-stack changes … those should be totally orthogonal
+  to managing lifetimes") — a position that the eventual 2020 alloca-only
+  restriction (`#149310`) directly reverses.
 - **2015-02, Discourse t/35591** — Björn Steinbrink's Rust experience: "I
   made the lifetime regions as small as possible, and sometimes an alloca
   starts its lifetime too late for the [memcpy] optimization to happen"; the
@@ -136,8 +140,14 @@ meta-arguments.
 - **2020-09, Discourse t/56555** — Michael Kruse's consistency rule ("for any
   execution path that reaches an @llvm.lifetime.end, all must go through a
   @llvm.lifetime.start"); jdoerfert: markers are always OK to remove.
-- **2020-12 → 2021-02, Discourse t/57244** — the central debate (Juneyoung
-  Lee, jdoerfert, Ralf Jung, Michael Kruse, jyknight):
+- **2020-12 → 2021-02, Discourse t/57244 + llvm-dev "lifetime.start/end"** —
+  the central debate (Juneyoung Lee, jdoerfert, Ralf Jung, Michael Kruse,
+  jyknight), conducted in parallel on Discourse and the mailing list
+  (companion of review D93376). The mailing list adds Ralf's monotonicity
+  rule: "Lifetimes can only change if that does not add new observable
+  behavior. For example, if two lifetimes overlap in the original program,
+  then shrinking them is not allowed since that would make
+  previously-definitely-inequal pointers now be potentially equal." Positions:
   - jdoerfert's model: lifetime = content property (`memset(undef)`), not an
     address constraint; never fold comparisons unless at least one address is
     unobserved; recommends "1) stop folding comparisons between different

@@ -89,6 +89,11 @@ required for the same alloca across live periods (coroutines assume yes)?
   overlapping markers; `#131927` proves the reverse transform is observable;
   `#169361` proves the whole notion is time-travel-sensitive (a never-executed
   path changes the answer).
+- The strongest constraint on changes: Ralf Jung's monotonicity rule
+  (llvm-dev 2021, quoted in `04` C2) — a lifetime change is illegal if it adds
+  new observable behavior, e.g. shrinking two overlapping lifetimes (which
+  would make previously-definitely-unequal addresses potentially equal). This
+  directly forbids the default StackColoring behavior in #132085.
 
 Unresolved: is the live set a dynamic property per program point (a "region
 analysis") or a static property of markers? Can the optimizer choose the live

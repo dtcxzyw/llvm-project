@@ -127,6 +127,21 @@ current `IsNoAliasCall`/`isAllocDisjoint` reasoning is about disjoint storage
 (sound for accesses) and is only usable for equality because of the "live
 allocations are disjoint" language rule.
 
+The sharpest formulation of the consistency requirement is Ralf Jung's
+**monotonicity rule** (llvm-dev, 2021-02-08, in the "lifetime.start/end"
+thread that is the mailing-list companion of Discourse t/57244):
+
+> "Lifetimes can only change if that does not add new observable behavior. For
+> example, if two lifetimes overlap in the original program, then shrinking
+> them is not allowed since that would make previously-definitely-inequal
+> pointers now be potentially equal."
+
+with the example: `x = malloc(4); y = malloc(4); eq = (x == y); free(x);
+free(y); print(eq);` — moving `free(x)` above the `malloc` for `y` is invalid
+because it can flip `eq` from defined-false to possibly-true. The same
+argument forbids the `stackcoloring-lifetime-start-on-first-use` shrink in
+#132085 whenever an address was already observed.
+
 ### C3. "Lifetime" must be prescriptive, not merely informational, if it is to
 carry the reuse guarantee
 

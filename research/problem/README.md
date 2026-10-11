@@ -110,10 +110,14 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
   - language rules: C99–C23, C++20/C++29 working drafts (incl. CWG 2822),
     WG14 TS 6010, Rust Reference/std/Miri, GCC `-fstack-reuse`,
     `language-rules.md`;
-  - LLVM Zulip and the llvm-dev mailing-list archives: coverage is recorded in
-    `zulip-llvm.md` (Zulip is not publicly readable end-to-end; the digest
-    states exactly what was and was not accessible).
+  - LLVM chat and mailing lists: there is **no LLVM Zulip** (real-time chat
+    moved to Discord in 2019 and is not publicly archived); the llvm-dev
+    mailing lists were searched and their digest is `zulip-llvm.md` (file name
+    kept for continuity). The 2020-12→2021-02 "lifetime.start/end"
+    mailing-list thread adds the "lifetimes may only change if that does not
+    add new observable behavior" formulation, quoted in `04`.
 - Known coverage limits: Phabricator reviews (D18827, D93376, D94002, D74094,
   …) were not read directly, only as quoted in the issues/discourse digests;
-  the Rust Zulip is not publicly searchable; live `alive2.llvm.org` links were
-  not re-run (they are cited as reported).
+  the Rust Zulip requires login and is not publicly searchable; LLVM Discord
+  history is not publicly archived; live `alive2.llvm.org` links were not
+  re-run (they are cited as reported).

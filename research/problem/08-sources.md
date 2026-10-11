@@ -297,9 +297,16 @@ Commits of record (this checkout):
   threads, verbatim quotes, unresolved questions list).
 - `work/deep-research/platforms/rust-community.md` — Rust Internals/users,
   UCG, Reddit, GCC Bugzilla.
-- Platform digests for LLVM Zulip / mailing lists and for C/C++/Rust
-  language-level rules are collected alongside (see the files in the same
-  directory).
+- `work/deep-research/platforms/language-rules.md` — C99–C23, C++20/C++29
+  drafts, WG14 TS 6010, Rust Reference/std/Miri, GCC, test corpora.
+- `work/deep-research/platforms/zulip-llvm.md` — LLVM chat/mailing-list
+  coverage. (There is no LLVM Zulip; real-time chat is Discord and is not
+  publicly archived. The llvm-dev mailing lists were searched; the key thread
+  is "lifetime.start/end", 2020-12→2021-02, the mailing-list companion of
+  Discourse t/57244, containing Ralf Jung's monotonicity rule quoted in `04`.
+  Other relevant llvm-dev threads: "lifetime.start/end clarification"
+  (2014-11, the #28641 case), "RFC: We should stop merging allocas in the
+  inliner" (2016-08), "alloca behavior in llvm IR" (2020-12).)
 - `work/deep-research/notes/` — raw issue dumps (issue bodies + all comments)
   for every issue listed above.
 - `work/deep-research/searches/` — saved GitHub search results.
