@@ -96,6 +96,10 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
   checkout, plus the git history of the relevant semantic decisions
   (2013 foldAllocaCmp, 2016 lifetime-start-on-first-use, 2021 LangRef lifetime
   specification, 2025 `#149310`/`#150248`, 2025 `#157852`).
+- Re-ran the core reproducers with the in-tree build (`build/bin/clang`,
+  `opt`, `lli`): the #45725 IR, the #43687 integer case, the #132085
+  StackColoring case and the C11 integer-arithmetic case all still reproduce;
+  see the "First-hand verification" section of `03-miscompilation-catalog.md`.
 - Collected external platform coverage with dedicated searches and
   quote-level digests (all under `work/deep-research/platforms/`):
   - LLVM Discourse: 48 threads read in full (semantics debates t/25721,

@@ -519,6 +519,66 @@ runtime correctness models (GC frames).
   inliner does not perform alloca merging"): the flip side — the current
   mechanism is *needed* for stack size and is already imperfect.
 
+## First-hand verification (this checkout)
+
+To confirm the problem is live in the October 2026 checkout, the following
+reproducers were run with the in-tree build (`build/bin/clang`, `build/bin/opt`,
+`build/bin/lli`, clang version 24.0.0git, HEAD `8acc97da2192`).
+
+1. **The original #45725 IR.** `opt -passes=instsimplify` on the `@src`
+   function still produces, in the `%c == true` block:
+
+   ```llvm
+   A:
+     call void @f(i1 true)
+     call void @f(i1 false)
+   ```
+
+   i.e. the two-observation contradiction is unchanged.
+
+2. **#43687 (C, `u == v` vs `u - v`).**
+
+   ```c
+   unsigned long u, v;
+   { int x[5]; u = (unsigned long)x; }
+   { int y[5]; v = (unsigned long)y; }
+   printf("u=%#lx v=%#lx diff=%#lx eq=%d\n", u, v, u-v, u==v);
+   ```
+
+   `clang -std=c11 -O3`: `u=0x7fffffffe4c0 v=0x7fffffffe4c0 diff=0 eq=0`
+   (equal values, zero difference, comparison says unequal); `-O0` is
+   consistent.
+
+3. **#132085 (StackColoring, `lli`).** The two-1000-byte-allocas example
+   with overlapping markers returns
+
+   ```console
+   $ lli --stackcoloring-lifetime-start-on-first-use=0 132085.ll ; echo $?
+   0
+   $ lli --stackcoloring-lifetime-start-on-first-use=1 132085.ll ; echo $?
+   1
+   ```
+
+   i.e. with the default first-use semantics, two allocations that the markers
+   declare simultaneously live are assigned the same address (exit 1 = the
+   `icmp eq` says "equal").
+
+4. **The C11 integer-arithmetic reproducer (A4).** Compiled with `clang -O2`:
+
+   ```console
+   x=140737488348360 y=140737488348360 x!=y=1 diff=0 eq=1
+   MISCOMPILE
+   ```
+
+   where `eq` is a pure-integer predicate (`x-y == y-x && x-y <= -(uintptr_t)1/2`)
+   that is true iff `x == y`. One execution observes the same address, a zero
+   integer difference, "not equal" under `!=`, and "equal" under integer
+   arithmetic. `-O0` is consistent.
+
+These confirm the three core mechanisms (InstSimplify fold, integer
+consistency, StackColoring merging) are all still present and observable with
+the default optimization pipeline of this checkout.
+
 ## Class F — Historical (for completeness)
 
 - **#3733** (2009): "Should be possible to share stack slots when variables
