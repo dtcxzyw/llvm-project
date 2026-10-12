@@ -60,6 +60,9 @@ Rules of thumb:
 - Re-executing an opener while its previous instance is live is UB and rejected
   by the verifier; `frame.end` on a dead range is a no-op, exactly like
   `llvm.lifetime.end` today.
+- `distinct` is set by the producer or by `frame-commit` (monotone option); it
+  is never added by a folding transform. The default commit uses **different
+  groups**, not `distinct`, for every fold it enables (see `02` §2.7.1).
 
 ## 1.3 What the model guarantees
 

@@ -533,6 +533,27 @@ Optional frontend control: a frontend that knows better can emit groups itself,
 can mark objects `distinct`, and can ask the commit to be conservative for
 specific objects (the default already is).
 
+### 2.7.1 When is `distinct` set?
+
+`distinct` is a **declaration, not a conclusion**. It is set exactly by:
+
+1. **the producer** (frontend or IR generator) at construction time, for objects
+   whose address the source language requires to be unique (GC roots,
+   `swifterror`, a "must not coalesce" request), or when the producer wants the
+   guarantee to hold even against objects that are not yet committed;
+2. **`frame-commit`**, optionally, as a monotone strengthening of an object that
+   must be separated even from objects that remain uncommitted or that later
+   passes create uncommitted. The default algorithm above does not use it: for
+   every fold the default policy performs, a different non-⊥ group is enough.
+
+It is **never** set by a folding or simplification pass, and it is never
+cleared. A fold that needs separation reads an existing group difference or an
+existing `distinct`; if neither is present, the fold is not performed (F5/F6).
+This is the deliberate difference from the tag proposals in which the folding
+transform added the tag. Clone/inlining copies the flag; merging an object into
+another is allowed only for address-unobserved objects and, if the merged-away
+object was `distinct`, the surviving object is set `distinct` as well.
+
 ## 2.8 Worked traces
 
 ### 2.8.1 `#45725` revisited
