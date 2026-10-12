@@ -42,9 +42,10 @@ Rules of thumb:
   re-entering a range site while its instance is live is UB and verifier-rejected.
 - `frame.separate`'s operands are object-derived pointers of this function
   (object bases, or constant GEPs); identical operands are rejected.
-- `frame.separate` is **side-effecting** (never DCE'd) but has **no positional
-  semantics**: it may be hoisted, sunk, duplicated or deduplicated freely. Only
-  its existence matters.
+- `frame.separate` is **side-effecting** (generic DCE keeps it) but has **no
+  runtime effect and no positional semantics**: a constraint canonicalization
+  may hoist it to the entry block, sink, duplicate or deduplicate it. Only its
+  existence matters.
 
 ## 1.2 What the model guarantees
 

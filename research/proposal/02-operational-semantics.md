@@ -304,6 +304,9 @@ condition 2 protects. The default is to decline when the object is observed;
   loads observe, and violate V4b. The survivor keeps its `distinct` and
   constraints; the merged-away object's constraints are rewritten (or are
   vacuous if the survivor already satisfies them).
+- **Deleting an object** whose value is unused deletes its ranges and
+  constraints with it (a constraint whose folded value is still live prevents
+  the deletion).
 
 ### 2.6.5 Constraint monotonicity
 

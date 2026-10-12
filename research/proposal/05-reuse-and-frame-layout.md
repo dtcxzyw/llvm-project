@@ -76,8 +76,9 @@ Properties:
    for `lifetime.end`); if impossible (critical edges, `musttail`), leave the
    range live — a widening.
 4. Objects whose callee had no explicit range get an explicit range for the
-   inlined region, so the layout can reuse them; this is the faithful mapping of
-   "one activation" to "one inlined region".
+   inlined region (the faithful mapping of "one activation" to "one inlined
+   region"), and, when that happens, all of the object's accesses are rewritten
+   to the new range value — otherwise defined accesses become poison/UB (2.6.6).
 
 Stack-size properties:
 
@@ -138,7 +139,8 @@ First-hand in this checkout (`build/bin/{clang,llc,lli}`):
 An independent measurement during the proposal phase: disabling the first-use
 shrink on 21 large C++ TUs of `llvm/lib/Support` + `llvm/lib/IR` costs
 **+0.71 %** total frame bytes (90 504 → 91 144), most files unchanged, with the
-pass's own `b1..b5` pattern losing 33 % (0 % for the nested-scope variant).
+pass's own small block-scope patterns losing 33–86 % (0 % for the nested-scope
+variant).
 That is an upper bound for scope-based producers: ESC additionally recovers
 reuse from precise frontend ranges, and frontends that know tighter scopes
 (Julia's GC liveness, C++ temporaries) can declare them.

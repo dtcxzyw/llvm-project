@@ -15,9 +15,11 @@
   unsatisfiable.
 - `poison` operands: no effect (so DCE of an object does not leave invalid IR).
   A fold that cannot name both objects must not fold.
-- The result is `void`; the call is side-effecting (never DCE'd) but has no
-  positional semantics: passes may hoist, sink, duplicate and deduplicate it
-  (dedup by operand pair). Constraints are function-local.
+- The result is `void`. The intrinsic has side effects so generic DCE keeps it,
+  but it has no runtime effect and no positional semantics; a dedicated
+  constraint-canonicalization pass may hoist it to the entry block, sink,
+  duplicate or deduplicate it (dedup by operand pair). Constraints are
+  function-local.
 
 *Cost*: O(1) per call.
 

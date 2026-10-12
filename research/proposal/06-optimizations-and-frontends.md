@@ -89,7 +89,9 @@ range-derived pointers.
 - Temporaries: one range per full-expression. A temporary whose materialization
   is conditional, or whose cleanup block is not dominated by the opener (V3
   forbids a PHI handle), falls back to hoisting the opener to the entry block
-  (loss of reuse) or to the implicit range.
+  (loss of reuse) or to the implicit range. C23 temporary-lifetime objects
+  ("need not have a unique address") are conservatively treated as distinct
+  while live; they share when their declared ranges are disjoint.
 - EH: `end`s in cleanup/landing-pad paths.
 - `sret`/NRVO/`byval`: caller objects; callee sees foreign pointers.
 - Optional `distinct` for ABI/language guarantees (e.g. GC roots; `swifterror`
