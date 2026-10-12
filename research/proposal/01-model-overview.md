@@ -65,6 +65,11 @@ Rules of thumb:
    on dead values stays defined.
 6. **Reuse.** Objects whose ranges cannot be simultaneously live may share
    storage, as computed by the layout; objects whose ranges overlap never do.
+7. **Declared lifetimes are respected.** Transformations may extend ranges;
+   shrinking is allowed only under the conditions of `02` §2.6.3 (no removed
+   access, and an address-unobserved object or materialized separations), and
+   object identities may change only for address-unobserved objects
+   (`02` §2.6.4).
 
 **Why accesses need a range value.** The object pointer exists for the whole
 activation and cannot express "this pointer belongs to *this* live period only".

@@ -7,8 +7,8 @@ groups + `frame-commit`) was rejected as too much machinery. LLVM 24.0.0git
 
 ## 0. Start from the frontend
 
-A frontend needs exactly six things from the stack model. Everything in ESC is
-derived from this list; anything not on it was deleted.
+A frontend needs the eight things below from the stack model. Everything in ESC
+is derived from this list; anything not on it was deleted.
 
 | Frontend need | What it looks like in practice | ESC mechanism |
 | --- | --- | --- |
@@ -46,25 +46,29 @@ Two principles follow, and they are the whole design:
    side-effecting, permanent, function-local instruction asserting
    `addr(a) ≠ addr(b)`. The only commitment a fold creates.
 5. **`distinct`** — a monotone per-object flag for frontends that need absolute
-   uniqueness (GC roots, `swifterror`): never co-located with anything.
+   uniqueness (e.g. GC roots): never co-located with anything.
 6. **Placement** — one choice `Π` per activation, satisfying: M1 (objects whose
    ranges may be simultaneously live have disjoint extents), M2 (every
    `frame.separate` pair is disjoint), M3 (frames/heap/globals disjoint), M4
    (alignment). Fixed for the activation; every observation reads it.
 7. **Folds** replace an equality comparison with a constant iff: an existing
    `frame.separate` constraint or `distinct` covers the pair; or the pair may
-   overlap (M1) — in which case the mutating fold **inserts the constraint**; or
-   the pair is cross-storage-class; or it is same-value arithmetic. Nothing else
-   folds.
+   overlap (`MayOverlap`) — in which case the mutating fold **inserts the
+   constraint**; or the pair is against a permanent storage class; or it is
+   same-value arithmetic. Same-object constant offsets write an offset
+   observation. Nothing else folds.
 8. **Stability is trivial**: constraints are permanent instructions; later
    canonicalization, range shrinking, dead-code deletion, or inlining cannot
-   remove them.
+   remove them. Shrinking a range of an *address-observed* object is allowed
+   only if the pass materializes the separations surviving observations rely on
+   (`02` §2.6.3).
 9. **Reuse** is the layout: merge objects whose ranges cannot be simultaneously
    live, subject to M1/M2. Deterministic, recomputed from the final IR.
-10. **No shrink discipline is imposed** on declared ranges: shrinking still
-    requires the usual no-access proof, but it needs no "conservation of
-    overlaps" bookkeeping, because any fold that consumed an overlap is
-    protected by its own constraint (need 7).
+10. **Shrinking** needs the no-access proof (for accesses) and the observation
+    condition of `02` §2.6.3 (an address-observed object either keeps its
+    ranges or materializes the separations surviving observations rely on);
+    folds are protected by their own constraints (need 7), but *unfolded*
+    observations are exactly what the second condition covers.
 11. **No `frame-commit`, no group partition, no uncommitted state, no
     fold-relevance gate, no colouring policy pass.** The frontend declares
     scopes; folding passes declare commitments; the layout decides reuse.
@@ -113,7 +117,7 @@ Everything the previous model computed, ESC derives or writes locally:
 | C15 one live range per value | `frame.range` returns a fresh value per activation; implicit range for range-free objects |
 | C1 no future peeking | folds read declared ranges and existing constraints only |
 | C2 all observations consistent | one `Π`; constraints force separation |
-| C3 prescriptive lifetimes | ranges are the prescription; transformations may only extend them |
+| C3 prescriptive lifetimes | ranges are the prescription; shrinking needs the no-access proof and the observation condition (`02` §2.6.3) |
 | C5 coalescing escaped objects is a feature | escaped objects with non-overlapping ranges share freely; comparisons stay coherent |
 | C6 no zapping | address computation stays defined |
 | C8 dynamic allocas | unchanged, never folded |
@@ -142,9 +146,15 @@ call void @use(ptr %r)
 call void @llvm.frame.end(ptr %r)
 ```
 
-The only difference for the frontend is that accesses use the range value
-(`%r`), which is what gives freshness; the scope structure is the same. When a
-comparison of two overlapping objects is folded, the compiler adds:
+The **migration cost** is real: every access inside a declared range must go
+through the range value, which for a frontend is an addressing-layer change
+(§`06` §6.4), not a local pointer swap. The mitigations are: objects with no
+explicit range keep the implicit whole-function range and need no change (so
+`-O0` and marker-free IR are unaffected); a frontend can migrate one variable at
+a time; and the upgrade pass rewrites accesses with an implicit-range fallback
+when provenance cannot be preserved.
+
+When a comparison of two overlapping objects is folded, the compiler adds:
 
 ```llvm
 call void @llvm.frame.separate(ptr %a, ptr %b)   ; permanent: these never share

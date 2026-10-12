@@ -19,9 +19,9 @@
 | §5.3.3 memory-use analysis | Range ops are byte-exact clobbers on the object; no marker may-alias games (`#194940`/`#132952` become structurally impossible). |
 | §5.4 MemCpyOpt | Extension always sound; shrinking needs the no-access proof; no loop `end` insertion (`#66403` gone). |
 | §5.5 speculation/pass interplay | Loads out of a range: poison (allowed); stores out: UB with an exact query; empty range deletion harmless; operand rewrites impossible (V3). |
-| §5.6 coroutine frame selection | Exact (range spans a suspend); address stability automatic. |
-| §5.7 alias analysis | Different objects: may alias (they may be co-located); overlapping ranges: NoAlias (M1); constrained/`distinct` pairs: NoAlias (M2). AA and address identity read the same relation instead of contradicting each other. |
-| §5.8 sanitizers | Ranges are the poison/unpoison brackets; operands are direct, so no `HasUntracedLifetimeIntrinsic` give-up. |
+| §5.6 coroutine frame selection | A range of the object spans the suspend (or its address lives across it); address stability automatic. |
+| §5.7 alias analysis | Different objects: **NoAlias** — if they may be simultaneously live, M1 places them at disjoint extents; if they are not, an access through the dead one is poison/UB, so co-location is unobservable. Same object: MayAlias. This matches today's BasicAA for distinct allocas and does not regress it. |
+| §5.8 sanitizers | Ranges are the poison/unpoison brackets; operands are direct, so no marker-visibility fallback is needed (the old `HasUntracedLifetimeIntrinsic` path no longer exists in this checkout). |
 | §5.9 unsound transforms (1)–(8) | (1) folds carry constraints; (2) overlapping ranges never co-locate; (3) stores outside ranges are UB with an exact query; (4) range deletion cannot invalidate folds; (5) clobbers and poison preserved; (6) one placement, no zapping; (7) no observation-based semantics; (8) no marker synthesis. |
 
 ## 6.2 Behaviours that must be expressible as illegal
@@ -33,29 +33,36 @@
 | moving a store out of a live range | R-STORE UB |
 | treating a dead load as a real load | R-LOAD poison |
 | deciding identity from observation sites | no observedness in the semantics |
-| remarking/shrinking the declared lifetime of an address-observed object | ranges are prescriptive; shrinking needs the no-access proof |
+| remarking/shrinking the declared lifetime of an address-observed object | ranges are prescriptive; shrinking needs the no-access proof **and** the observation condition (2.6.3) |
 
 ## 6.3 Effect on specific passes and analyses
 
 - **InstCombine / InstSimplify**: the pointer-`icmp` path implements F1–F10.
   Read-only simplifications use F1/F3/F4/F5; mutating folds add constraints for
   F2/F6. `foldAllocaCmp`'s guess half is deleted.
-- **DSE / MemorySSA / MDA**: objects are extents; `frame.range` resets,
-  `frame.end` terminates; alias queries are precise; speculation follows the
-  existing poison/UB rules.
+- **DSE / MemorySSA / MDA**: objects are extents; `frame.range` is a write
+  (reset to `undef`) of the object's bytes, `frame.end` a terminator/clobber of
+  it; alias queries are precise; speculation follows the existing poison/UB
+  rules. Without this MemorySSA definition the calls would be full clobbers and
+  the promised optimizations would be lost.
 - **mem2reg / SROA**: promotion deletes objects; independent splits only for
   unobserved objects; no sub-extents.
-- **GVN / LICM / SimplifyCFG**: range ops are clobbers; loads hoisted above an
-  opener are poison; stores hoisted out of a range must be prevented (`#51838`
-  becomes a checkable query); constraints are position-irrelevant and need no
-  special handling.
+- **GVN / LICM / SimplifyCFG**: range ops are clobbers of the object; loads
+  hoisted above an opener are poison; stores hoisted out of a range must be
+  prevented (`#51838` becomes a checkable query); constraints are
+  position-irrelevant and need no special handling.
 - **MemCpyOpt**: extension or unobserved removal.
 - **Inliner**: Section 2.6.6/`05` §5.4.
-- **JumpThreading / loop transforms**: may clone ranges (new sites) and constraints
-  (duplicates are idempotent); may extend ends; may not shrink without proof.
-- **CoroSplit**: frame selection by the suspend query; `Π` preserved.
-- **ASan / HWASan / MSan**: range regions are the poison brackets; the
-  `#157852` poison-vs-trap convention is unchanged.
+- **JumpThreading / loop transforms**: may clone ranges (new sites) and
+  constraints (duplicates are idempotent); may extend ends; may not shrink
+  without the conditions of 2.6.3.
+- **CoroSplit**: the semantics is the unsplit activation; objects whose address
+  lives across a suspend move to the coroutine frame with their ranges and
+  constraints; address stability follows from `Π`.
+- **ASan / HWASan / MSan**: range regions are the poison brackets; a pass that
+  replaces an alloca with a call (`__asan_stack_malloc`) rebases the object
+  (ranges/constraints keep their operands) or declines (2.6.7); the `#157852`
+  poison-vs-trap convention is unchanged.
 - **SelectionDAG / GlobalISel**: objects become frame indices; ranges emit no
   code (except optional sanitizer poison); the layout pass replaces
   `StackColoring`.
@@ -64,16 +71,29 @@
 
 ## 6.4 Frontends
 
+**Migration cost, stated plainly.** Every access inside a declared range must go
+through a range value. For a frontend this is an addressing-layer change
+(clang's `Address`/`LocalDeclMap`, rustc's `PlaceRef`, the Swift/Julia/CIR
+equivalents), not a local pointer swap. Three mitigations: an object with no
+explicit range keeps the implicit whole-function range and needs **no** change
+(so `-O0` and marker-free IR work unchanged); a frontend can migrate variable by
+variable; and the upgrade pass rewrites accesses with an implicit-range fallback
+when provenance cannot be preserved. Freshness (frontend need 4) exists for
+range-derived pointers.
+
 ### C / C++ (clang, CIR)
 
 - Address-taking locals: object + one range per scope (declaration to scope
   exit, on all exit paths); `goto`-bypassed declarations: implicit whole-object
   range (the `PR28267` suppression becomes "no range").
-- Temporaries: one range per full-expression; C23 temporary-lifetime objects may
-  share (no `distinct`, ranges as declared).
+- Temporaries: one range per full-expression. A temporary whose materialization
+  is conditional, or whose cleanup block is not dominated by the opener (V3
+  forbids a PHI handle), falls back to hoisting the opener to the entry block
+  (loss of reuse) or to the implicit range.
 - EH: `end`s in cleanup/landing-pad paths.
 - `sret`/NRVO/`byval`: caller objects; callee sees foreign pointers.
-- Optional `distinct` for ABI/language guarantees (e.g. `swifterror`).
+- Optional `distinct` for ABI/language guarantees (e.g. GC roots; `swifterror`
+  allocas stay out of the model, ABI-special as today).
 - ASan: ranges are the unpoison/poison points.
 
 ### Rust
@@ -115,3 +135,27 @@
 
 Frontends do **not** manage reuse, commitments or proofs: they declare scopes,
 and the compiler does the rest.
+
+## 6.5 Pass sweep (categories)
+
+Everything in the tree that today inspects or rewrites `llvm.lifetime`,
+`AllocaInst` identity, or frame layout must be ported. The lifetime surface in
+this checkout is 62 files / 152 sites (an independent audit's count); this
+proposal fixes the *rules* those sites must follow, not the port itself:
+
+- **range construction/upgrade**: `frame-upgrade`, AutoUpgrade, clang/Rust
+  emission;
+- **range motion and deletion**: inliner, loop transforms (unroll, version,
+  idiom), JumpThreading/SimplifyCFG, CodeExtractor/HotColdSplit/PartialInline;
+- **memory-effect users**: DSE, MemorySSA/MDA, GVN, LICM, MemCpyOpt, SROA,
+  PromoteMemToReg, DSE-of-lifetime patterns;
+- **frame selection**: `StackLifetime`, CoroSplit/CoroFrame, SafeStack,
+  ASan/HWASan frame replacement, `-fstack-size-section`;
+- **layout**: the new packing pass in place of `StackColoring`;
+- **verifier and the instrumented checkers** (`03`).
+
+The audit also flagged that several of these passes (`HotColdSplit`,
+`LoopVectorize`, `LowerMatrixIntrinsics`, `GlobalOpt`, TRE) create or move
+accesses and must be taught the range-value rule; the fallback (keep the
+implicit range/object value) is always available when a pass cannot thread a
+range value.

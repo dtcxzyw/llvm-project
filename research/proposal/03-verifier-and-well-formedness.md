@@ -4,14 +4,20 @@
 
 ### V1 — constraints
 
-- `llvm.frame.separate(ptr %a, ptr %b)`: both operands are pointers derived
-  (through constant GEPs/bitcasts) from object declarations of the same
-  function, or `poison`; the two *objects* must differ (identical operands are
-  rejected as unsatisfiable; same-object constant offsets with different values
-  are trivially true and accepted).
+- `llvm.frame.separate(ptr %a, ptr %b)`: both operands are derived, through
+  constant GEPs/bitcasts, from object declarations of this function **or from
+  `frame.range` values of such objects**, or are `poison`. The **base objects**
+  are what the constraint talks about.
+- Different base objects: the pair joins `Constr`; M2 separates their extents.
+- Same base object: the operands must have different constant offsets; the
+  instruction is then an *offset observation* (2.2.3) that imposes nothing on
+  the placement. Identical offsets (or the same value) are rejected as
+  unsatisfiable.
+- `poison` operands: no effect (so DCE of an object does not leave invalid IR).
+  A fold that cannot name both objects must not fold.
 - The result is `void`; the call is side-effecting (never DCE'd) but has no
-  positional semantics: it may be hoisted, sunk, duplicated or deduplicated.
-- Constraints are function-local; they cannot escape.
+  positional semantics: passes may hoist, sink, duplicate and deduplicate it
+  (dedup by operand pair). Constraints are function-local.
 
 *Cost*: O(1) per call.
 
@@ -28,8 +34,9 @@
 
 ### V3 — ranges
 
-- `llvm.frame.range(ptr %o)`: `%o` is an object declaration or `poison`; the
-  result is a fresh pointer value.
+- `llvm.frame.range(ptr %o)`: `%o` is an object declaration (`alloca`, or the
+  result of `llvm.structured.alloca`/`parallel_alloca`) or `poison`; the result
+  is a fresh pointer value.
 - `llvm.frame.end(ptr %r)`: `%r` is directly the result of a `frame.range` in
   the same function, or `poison`. No phi, select, bitcast, GEP or freeze; a pass
   that cannot keep this clones or drops the range instead of re-pointing it
@@ -38,14 +45,27 @@
 
 *Cost*: O(1); no walking of the object's uses.
 
-### V4 — no range re-entry
+### V4 — one live range per object
 
-For every range site `r`: in the CFG obtained by removing the blocks that
-execute an `end` of `r`, no block executing `opener(r)` is reachable from
-itself. Detected by one reachability query per site (cut at ends); repaired by
-dropping the offending `end`s (widening) or by hoisting the range.
+Two clauses, both evaluated with the per-object may-live dataflow of `02`
+§2.2.2 (instruction-level, including unwind edges; implicit ranges count as
+live everywhere):
 
-*Not a rule*: nested ranges of different objects, loops, `goto` into scopes,
+1. **no site re-entry**: for every range site `r`, `r` is not may-live at its
+   own opener (a re-entry would create a second instance);
+2. **no concurrent ranges of one object**: at no point are two sites of the
+   same object both may-live.
+
+*Detection*: per object, the **subset automaton** over its range sites
+(instruction-level states = the set of sites whose instance is live), which is
+exact and small (an object has 1–3 sites); the block-granularity may-live
+dataflow is the conservative pre-filter.
+*Repair*: a site that can be re-entered or overlapped must be widened into a
+single range (delete its duplicate openers and the intervening ends, or fall
+back to the implicit whole-function range). Merely dropping an `end` is not a
+repair: it can create the concurrency this rule forbids.
+
+*Not a rule*: nested ranges of *different* objects, loops, `goto` into scopes,
 missing ends, ends on paths that never opened — all accepted.
 
 ### V5 — scoping
@@ -59,13 +79,13 @@ The physical layout is a pass output, not IR text. `-verify-frame-layout`
 recomputes from the *final* IR:
 
 1. M1: no two objects with `MayOverlap` share bytes;
-2. M2: every constraint pair (and every `distinct` object against all others)
-   is disjoint;
+2. M2: every object pair in `Constr` (and every `distinct` object against all
+   others) is disjoint; same-object offset observations impose nothing;
 3. M4: alignment; then reports the frame size.
 
-The recomputation may use the cheap `MayOverlap` over-approximation (sound for
-the check) and the exact pairwise check on demand. Cost: the layout's own
-analysis plus a comparison.
+The certificate must recompute `MayOverlap` **with the same approximation the
+layout used**; using a weaker relation than the layout would not check the
+guarantee, and using a stronger one would reject legal layouts.
 
 ## 3.2 Verifier error vs dynamic UB
 
@@ -73,7 +93,7 @@ analysis plus a comparison.
 | --- | --- |
 | malformed constraint/range operand (V1/V3) | verifier error |
 | `distinct` on a dynamic/zero-size object (V2) | verifier error |
-| range re-entry (V4) | verifier error |
+| range re-entry or concurrent ranges of one object (V4) | verifier error |
 | access through a dead/stale range | dynamic poison/UB (keeps load speculation and `#157852` legal) |
 | store outside every live range | dynamic UB |
 | a layout violating M1/M2 | layout bug, caught by the V6 certificate; not representable in IR text |
@@ -91,53 +111,56 @@ is observable. None of them is of the form "remember to add a fact later".
 ### 3.3.1 Fold discipline (2.6.1)
 
 A mutating fold of a `MayOverlap` pair must insert `frame.separate` in the same
-transform. This is the core discipline, and it is *local* to the folding
-helper: a read-only query never creates it; a mutating InstCombine-style fold
-does. A violation (folding without the constraint) would leave a constant whose
-justification can later disappear — the `#169361` mechanism. It is enforced by
-tests per fold site plus `-verify-frame-folds` (a debug pass that re-runs the
-fold decision on surviving comparisons and reports constants that would not be
-justified; see §3.5).
+transform; a same-object offset fold inserts an offset observation. This is the
+core discipline, local to the folding helper: read-only queries never create
+constraints. A violation would leave a constant whose justification can later
+disappear — the `#169361` mechanism. It is enforced by tests per fold site and
+by the instrumented `-verify-frame-folds` (§3.5).
 
 ### 3.3.2 Range shrinking (2.6.3)
 
-Shrinking requires the no-access proof. There is no additional conservation
-obligation: folds carry their own constraints, and unfolded observations read
-the placement. Violating the no-access proof turns defined accesses into
-poison/UB — a local, detectable error (`-verify-frame-access` in debug builds
-re-checks removed regions with AA).
+Shrinking requires the no-access proof **and** condition 2 of 2.6.3: the object
+is address-unobserved, or every separation the removed overlap implied for a
+surviving observation is materialized as `frame.separate`. Folds are already
+protected by their own constraints; *unfolded* observations are what the second
+condition protects. Violating the first turns defined accesses into poison/UB;
+violating the second can turn a forced-false observation into a
+placement-dependent one. Both are checked by the instrumented
+`-verify-frame-shrink`.
 
 ### 3.3.3 Splitting and merging objects (2.6.4)
 
-Independent splits and identity merges require the object to be
-address-unobserved. "Observed" includes being an operand of `frame.separate`;
-this is what prevents the fold-erasure loophole (a folded comparison is gone
-from the IR, but its constraint remains as the observation). Violating the rule
-can change forced inequalities into placement-dependent relations, caught by
-`-verify-frame-folds`.
+Independent splits require the object to be address-unobserved; identity merges
+require both objects unobserved **and** `¬MayOverlap`. "Observed" includes being
+an operand of `frame.separate`, which closes the fold-erasure loophole (a folded
+comparison is gone from the IR, but its constraint remains as the observation).
+The `¬MayOverlap` condition is about accesses: merging two simultaneously-live
+objects would put two live ranges on one storage and violate V4b.
 
 ### 3.3.4 Constraint removal (2.6.5)
 
 A constraint may be removed only with a proof that no surviving use can observe
-the pair's relation. In practice constraints are permanent; `-verify-frame-folds`
-reports any constant whose covering constraint is gone.
+the pair's relation. In practice constraints are permanent; the instrumented
+`-verify-frame-folds` reports a folded pair whose covering constraint is gone.
 
 ### 3.3.5 Inlining (2.6.6)
 
-The inliner inserts constraints for cross-frame comparisons and for
-address-observed cloned/caller pairs. Violating it lets a formerly-forced
-comparison become possibly-equal. The check is local (the inliner knows the
-cloned objects and can query `PointerMayBeCaptured`/`captures(address)`); the
-fallback (insert a constraint, or widen a range) is always available.
+The inliner inserts constraints for cross-frame comparisons and address-observed
+cloned/caller pairs, using **the same `MayOverlap` approximation as the layout**
+when it skips one; it rewrites accesses when it materializes a range for a
+cloned object; and it widens when it cannot insert an `end`. The check is local;
+the fallback (insert a constraint, keep the implicit range, widen) is always
+available. Violating it can change a forced-false cross-frame comparison into a
+possibly-equal one.
 
 ### 3.3.6 What "observed" means everywhere
 
 Observedness is **never a semantic property**: the machine, the placement rules
 and the fold rules do not consult it. It is only a *rewrite precondition*
-(2.6.4) or an inliner precision knob (2.6.6): a transformation that changes
-which addresses exist must show that no surviving use can see the difference,
-checked in the current IR at the moment of the rewrite. If the check fails, the
-pass declines (or uses a fallback). This is the same kind of precondition as
+(2.6.3/2.6.4) or a precision knob (2.6.6): a transformation that changes which
+addresses exist must show that no surviving use can see the difference, checked
+in the current IR at the moment of the rewrite. If the check fails, the pass
+declines or uses a fallback. This is the same kind of precondition as
 `isAllocaPromotable` / `PointerMayBeCaptured` / `captures(address)`.
 
 ## 3.4 Producibility
@@ -147,7 +170,7 @@ pass declines (or uses a fallback). This is the same kind of precondition as
 | V1 constraints | omit them (no commitment; maximal reuse) |
 | V2 objects | keep the alloca dynamic (out of the model) |
 | V3 ranges | use the object's implicit whole-function range |
-| V4 no re-entry | drop the end (widen) or hoist the range |
+| V4 one live range per object | merge the object's sites into one range, or fall back to the implicit whole-function range |
 | V6 layout | a fresh extent is always legal; the layout never fails |
 
 Frontends that cannot compute precise ranges emit the implicit whole-function
@@ -155,19 +178,23 @@ range: correct, never merged, no folds.
 
 ## 3.5 Debug and CI checkers
 
+Three obligations cannot be checked after the fact (a fold erases its operands;
+a shrink is local), so those checkers are **instrumented**: the pass records its
+decision and the checker validates it.
+
 | Checker | What it does |
 | --- | --- |
-| `-verify-frame-layout` | recomputes M1/M2/M4 for the emitted layout (V6) |
-| `-verify-frame-folds` | scans for folded equality constants whose justifying constraint/`distinct`/cross-class fact is absent, and re-checks the fold decision on surviving comparisons |
-| `-verify-frame-access` | re-checks removed range regions with AA (shrink proofs) |
-| `-verify-frame-inline` | re-checks the inliner's constraint insertion for merged functions |
+| `-verify-frame-layout` | recomputes M1/M2/M4 for the emitted layout with the layout's own `MayOverlap` (V6) |
+| `-verify-frame-folds` | instruments the fold helper: records `(o1,o2)` before each fold and checks at the end that each pair is covered by a constraint, `distinct`, a permanent cross-class fact, or same-object offsets. A post-hoc scan of constants is impossible (their operands are gone) |
+| `-verify-frame-shrink` | instruments range shrinking: snapshots surviving address observations before the edit and checks condition 2 of 2.6.3 after it |
+| `-verify-frame-inline` | instruments the inliner: records cloned-object/caller pairs and checks each against M1 (layout approximation) or an inserted constraint |
 
 ## 3.6 Complexity
 
 | Analysis | Cost |
 | --- | --- |
 | V1/V2/V3/V5 | O(1) per instruction |
-| V4 | O(V+E) per range site (cut at ends) |
+| V4 | per-object subset automaton over its sites (exact, 1–3 sites); may-live dataflow as pre-filter |
 | `Live` may-dataflow | O((V+E)·R/64) words |
 | `MayOverlap` exact | O(V+E) per range-site pair; cheap form is one dataflow |
 | layout | interval/graph packing over M1 ∪ constraints |

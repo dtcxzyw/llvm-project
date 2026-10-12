@@ -14,9 +14,11 @@ For a pointer `P = Ptr(⟨inv, o, ι?, off⟩, a)` of the current activation,
 3. **A `frame.separate` constraint covers the pair**: different in every valid
    placement. `icmp eq` → `false` under the in-bounds side conditions.
 4. **`distinct(o)`**: `o` differs from every other object. Same fold.
-5. **Cross storage class** (object vs global, live heap allocation, dynamic
-   alloca, `byval`/`dereferenceable` argument storage): different (M3 and the
-   shared allocation rules).
+5. **Cross storage class against a permanent class** (globals, live heap
+   allocations with allocation-disjointness, dynamic allocas): different (M3 and
+   the shared allocation rules). Argument storage (`byval`, `dereferenceable`)
+   is *not* folded here: inlining turns it into a frame object with no trace
+   (2.6.1 rule 3).
 6. **`MayOverlap(o1,o2)`**: different in every valid placement (M1). A
    *mutating* fold may convert this into fact 3 and fold; a read-only query may
    not fold on it (the overlap could disappear later; the constraint makes it
@@ -42,11 +44,12 @@ non-zero sizes, constant offsets, and a distance smaller than the object size
 | F2 | same object, different constant offsets | `false` | by offsets | **insert `frame.separate(p,q)`** | permanent |
 | F3 | constraint covers the pair | `false` | no fold | none | permanent |
 | F4 | `distinct(o1)` or `distinct(o2)` | `false` | no fold | none | permanent (monotone) |
-| F5 | cross storage class | `false` | no fold | none | permanent (axiom) |
+| F5 | cross class against a permanent class (global / live heap / dynamic alloca) | `false` | no fold | none | permanent (M3 axiom) |
+| F5b | object vs `byval`/`dereferenceable` argument storage | no fold | no fold | deferred: after inlining it is F6/F3 with a real object | — |
 | F6 | `MayOverlap(o1,o2)` (no F3) | `false` | no fold | **mutating fold inserts `frame.separate`** | permanent |
 | F7 | otherwise (disjoint ranges, no constraint) | no fold | no fold | none | — |
 | F8 | zero-size | no fold | no fold | — | — |
-| F9 | wildcard / dynamic alloca / unknown | no fold | no fold | — | — |
+| F9 | wildcard (`inttoptr`) / unknown provenance | no fold | no fold | — | — |
 | F10 | `ptrtoint` comparisons | as F1–F9 after re-fusion | same | same | permanent |
 
 Consequences:
@@ -78,11 +81,13 @@ re-commit. `#131927` (deleting an empty range pair) and `#169361` (deleting a
 dead overlap path) cannot invalidate a fold, because range structure is not a
 fold justification.
 
-**L4 (range changes are independent).** Extending, shrinking (with the no-access
-proof) or deleting ranges changes `MayOverlap` for *future* folds and the
-layout's merge opportunities, but never affects an existing constraint. A future
-fold that needs a vanished overlap simply does not happen (F7); if it happens,
-it writes its own constraint.
+**L4 (range changes never weaken an existing constraint).** Extending or
+deleting ranges, and shrinking them under the conditions of 2.6.3, changes
+`MayOverlap` for *future* folds and the layout's merge opportunities, but never
+affects an existing `frame.separate`. A future fold that needs a vanished
+overlap simply does not happen (F7); if it happens, it writes its own
+constraint. Shrinking is separately constrained: it must keep every surviving
+observation's forced separation (2.6.3 condition 2).
 
 **L5 (splits cannot erase observations).** A constraint is an operand use of
 both objects; independent splits and identity merges require an
@@ -141,6 +146,11 @@ by a constraint the placement must respect.
 | **D4 Julia** | Frontend declares use-region ranges; no backend shrink. |
 | **E `#51912`/`#13879`** | Adjacency excluded by the in-bounds side conditions; consistent at run time. |
 | **E `bz47090`** | Unchanged (globals). |
+| **E `#54002`** | Heap-side consistency; out of scope. ESC supplies the stack half (`distinct`/constraints); the heap fold's commitment problem stays with the shared model. |
+| **E `#37090`** (struct-return address escape) | Objects have stable addresses; constraints pin relations the source forces. |
+| **E `#141892`** (speculated load of a dead object) | Poison-load rule preserved; speculation legal. |
+| **E pgrx#1514** | Same class as A2 (integer/pointer inconsistency); fixed by one placement. |
+| **E `#87446`, `#53978`, `#39573`, `#47253`** | Stack-size wishes; addressed by frontend-declared ranges and the layout, bounded by the measured numbers (`05` §5.7). |
 | **E `#46103`** | Coloring is deleted; the layout mutates no IR. |
 | **E `#167733`/`#151785`** | `frame.end` takes the range value directly (V3). |
 | **E `#211179`** | Range ops are side-effecting and need no machine-level movement. |

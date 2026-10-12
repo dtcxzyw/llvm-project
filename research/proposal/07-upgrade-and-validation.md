@@ -19,26 +19,35 @@ marker-free behavior).
 1. **Marker-free alloca**: keep the object; all uses work through the implicit
    range. No rewriting.
 2. **Single pair** (`alloca; start; …; end`): create `%r = frame.range(%o)` at
-   the `start` (hoisted to the common dominator of the uses if conditional — a
-   widening); rewrite access uses inside the region to `%r`; rewrite the `end`.
-   Address-only uses may keep `%o`.
-3. **Several pairs / inliner output**: one range per maximal live period; uses
-   are assigned to the dominating period; a pointer crossing a period boundary
-   (the `#95630` shape) collapses into the containing/whole-object range; a
-   `start` on a live object becomes `end` + new `range`; an `end` without a
-   `start` becomes a no-op end.
-4. **Failures** (computed goto shapes, hidden casts, irreducible CFG): fall back
-   to the implicit whole-function range. Sound; reuse is lost for that object.
+   the `start` (hoisted to the nearest common dominator of the region's uses if
+   the `start` is conditional — a widening); rewrite every **access** use
+   reachable inside the region to `%r`. A GEP-chain computed before the `start`
+   and used for an access inside the region is cloned on `%r` at the use site
+   (provenance-safe); if the chain is shared across periods and cannot be cloned
+   soundly, the object falls back to step 4. Address-only uses may keep `%o`
+   (same address).
+3. **Several pairs / inliner output**: one range per maximal live period. A use
+   must be dominated by exactly one period on every path; if it can be reached
+   from several periods, the object collapses to a single range covering all
+   its periods (a widening, step 4). A pointer crossing a period boundary (the
+   `#95630` shape) forces the collapse. A `start` executed on a live object
+   becomes `end` + new `range`; an `end` without a `start` becomes a no-op end.
+4. **Fallback** (computed goto shapes, hidden casts, irreducible CFG, chains
+   shared across periods): keep the object and drop its explicit ranges; all its
+   accesses use the implicit whole-function range. This is the universal
+   widening; the object gets no reuse and no folds but stays fully defined.
 5. **Old optimized bitcode**: a comparison may already have been folded by a
    previous compiler under the old "distinct allocas" assumption, and the
-   current IR no longer shows the observation. To reproduce the old
-   assumption, the upgrader marks every alloca whose address is observed
-   (`icmp`/`ptrtoint`/`ptrtoaddr`/address-capturing calls) as `distinct`. This
-   preserves the old behavior exactly where it mattered; new frontends emit
-   precise ranges/constraints and get reuse. (The cost of `distinct` on old
-   bitcode is a quality, not correctness, item; measured in the upgrade
-   corpus.)
-6. Drop the `llvm.lifetime` calls; `poison` operands disappear.
+   current IR no longer shows the observation. To reproduce the old assumption,
+   the upgrader marks every alloca whose address is observed (an `icmp`/
+   `ptrtoint`/`ptrtoaddr` of a derived pointer, an escaping store of the
+   pointer, or an address-capturing call) as `distinct`. This preserves the old
+   behavior exactly where it mattered; the cost is lost reuse for observed
+   objects in old modules (a measured item), never correctness.
+6. **Zero-size allocas** keep no ranges and no `distinct` ("may not be unique").
+7. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual/textual
+   IR goes through the `frame-upgrade` pipeline pass; bitcode goes through the
+   reader hook (`AutoUpgrade`), which runs the same conversion.
 
 The conversion only ever *widens* (the fallback is the widest); no defined
 access becomes undefined. New intrinsic names (`llvm.frame.*`) avoid the

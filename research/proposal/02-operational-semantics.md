@@ -37,29 +37,51 @@ forward may-dataflow over the CFG (including unwind edges); used by the verifier
 
 ### 2.2.2 `MayOverlap(o1, o2)`
 
-> `MayOverlap(o1,o2)` holds iff some execution has a live range of `o1` and a
-> live range of `o2` simultaneously (whole-object ranges, so "byte-overlapping"
-> is automatic).
+> `MayOverlap(o1,o2)` holds iff some execution reaches a point where both
+> objects have a live range at the same time (whole-object ranges, so byte
+> overlap is automatic; an object with no explicit range has the implicit
+> whole-function range and is live at every point).
 
-Exact check: for each pair of range sites `(r1 of o1, r2 of o2)`, ask whether
-`opener(r2)` is reachable from `opener(r1)` avoiding all ends of `r1` (or
-symmetrically); 4-state product reachability, `O(V+E)` per pair. A cheap sound
-over-approximation is block-granularity may-live set intersection; the layout
-and the certificate may use it (it can only add constraints).
+*Exact computation.* Take the product of the two per-object "live" automata
+over the **instruction-level** CFG (including unwind edges), with states
+`{}`, `{r1}`, `{r2}`, `{r1,r2}`; `MayOverlap` holds iff the `{r1,r2}` state is
+reachable. For two explicit sites there is an equivalent formulation: the state
+is reachable iff `opener(r2)` is reachable from `opener(r1)` without executing
+an `end` of `r1` (both are live immediately after the opener), or symmetrically;
+this must be evaluated instruction by instruction, because an `end` and an
+opener can sit in the same block in either order. Implicit ranges are "live
+everywhere" and simply participate as permanently set bits.
+
+*Approximation.* A cheap sound over-approximation is the block-granularity
+may-live bit dataflow (the same one V4 uses): a bit set at a block boundary
+means "may be live here", and a block where both bits may be set is a candidate.
+The layout, the inliner and the certificate **must agree on the approximation
+used** (2.6.6): a constraint may be skipped in favour of M1 only if the
+separation the layout will actually enforce is at least as strong.
 
 ### 2.2.3 Constraints
 
-`Constr = { (o1,o2) : the function contains `frame.separate(a,b)` with a derived
-from o1 and b derived from o2 }`, plus the implicit pairs created by `distinct`
-(`distinct(o)` = o separated from every other object). Constraints are part of
-the program text; no step changes them.
+Two kinds of `frame.separate` instructions:
+
+- **Object pair constraints**: `a` and `b` derive from *different* objects.
+  `Constr` collects those pairs; M2 requires their extents to be disjoint. The
+  implicit pairs created by `distinct` (`distinct(o)` = o separated from every
+  other object) join the same set.
+- **Offset observations**: `a` and `b` derive from the *same* object with
+  different constant offsets. The inequality follows from the object being one
+  contiguous extent, so the instruction imposes no additional placement
+  requirement; its only role is to be an operand use that keeps the object
+  address-observed for the split/merge precondition (2.6.4) — this is how a
+  same-object offset fold records itself.
+
+Constraints are part of the program text; no step changes them.
 
 ## 2.3 Step rules
 
 ### R-ENTRY
 
 Push an activation; choose `Π` nondeterministically among all placements
-satisfying M1–M4 (2.5). Bind each object to `Ptr(⟨f,o,⊥,0⟩, Π(o).lo)`; memory
+satisfying M1–M4 (2.5). Bind each object to `Ptr(⟨f,o,·,0⟩, Π(o).lo)`; memory
 starts `undef`. This is the only address nondeterminism, chosen once.
 
 ### R-ALLOCA
@@ -71,7 +93,9 @@ instruction binds `%o` to the object value. (Dynamic allocas are R-DYNALLOCA.)
 
 `%r = call ptr @llvm.frame.range(ptr %o)`:
 
-1. if `λ(site) ≠ ⊥` → **UB** (re-entry; V4 rejects statically);
+1. if `λ(site) ≠ none`, or if another range site of the **same object** has a live
+   instance → **UB** (a range site cannot be re-entered, and one object cannot
+   have two concurrent live ranges; V4/V4b reject both statically);
 2. fresh token `ι`; `λ(site) := ι`;
 3. reset `μ` on the object's bytes to `undef` (the kill point for DSE);
 4. bind `%r` to `Ptr(⟨f,o,ι,0⟩, Π(o).lo)`.
@@ -83,7 +107,7 @@ provenance.
 
 `call void @llvm.frame.end(ptr %r)` with `%r = Ptr(⟨f,o,ι,0⟩,_)`:
 
-- if `λ(site(r)) = ι` → `λ(site(r)) := ⊥`;
+- if `λ(site(r)) = ι` → `λ(site(r)) := none`;
 - otherwise (already ended, or poison) → no-op.
 
 ### R-SEPARATE
@@ -95,10 +119,10 @@ placement chosen at R-ENTRY already satisfies M2.
 
 `%p = Ptr(⟨inv,o,ι?,off⟩, a)`; extents are the whole object (0 ≤ off < size):
 
-- `ι ≠ ⊥`: admitted iff `λ(site(ι)) = ι`;
-- `ι = ⊥` and `o` has no range sites: the implicit whole-function range is
+- `ι ≠ none`: admitted iff `λ(site(ι)) = ι`;
+- `ι = none` and `o` has no range sites: the implicit whole-function range is
   live; admitted;
-- `ι = ⊥` and `o` has range sites: **not admitted** (address-only pointer);
+- `ι = none` and `o` has range sites: **not admitted** (address-only pointer);
 - wildcard (`inttoptr`): resolved against `ξ` (some recorded token must be live).
 
 Admitted → load returns the bytes (unwritten: `undef`); store writes.
@@ -112,9 +136,16 @@ Adds the offset to `addr`, keeping the provenance chain; no liveness consulted;
 
 ### R-PTRTOINT / R-PTRTOADDR
 
-`ptrtoint` yields `addr` and records in `ξ`: the instance token for a
-range-provenance pointer; the instances live at the exposure for an
-address-only pointer. `ptrtoaddr` yields the same integer and records nothing.
+`ptrtoint` yields `addr` and records in `ξ`:
+
+- for a range-provenance pointer: its instance token;
+- for an address-only pointer of an object **with** explicit ranges: the
+  instances live at the exposure (possibly none);
+- for an address-only pointer of a **range-free** object: the object's implicit
+  range marker, so `inttoptr(ptrtoint(&x))` round-trips and accesses while the
+  object is live (the C14 heap-equivalence requirement).
+
+`ptrtoaddr` yields the same integer and records nothing.
 
 ### R-INTTOPTR
 
@@ -145,9 +176,16 @@ accesses are admitted while the caller's instance is live.
   widen (sound).
 - Coroutine suspend: `Π, λ, μ, ξ` preserved; a range across a suspend keeps its
   value and address.
-- `returns_twice`: `Π` is fixed, so a second return sees the same addresses; for
-  the layout, ranges opened before the call site are treated as may-live there
-  (conservative).
+- `returns_twice` / `longjmp`: the second return may resume any state reachable
+  at the first entry to the call. `Π` is fixed, so addresses do not change and a
+  `longjmp` does not execute intervening `end`s. The machine's rule: an instance
+  live at the call site stays live across the call; an instance whose opener may
+  have executed before the call may also be live after the second return. For
+  the layout this is handled conservatively and totally: in a function that
+  contains a `returns_twice` call site, every range opened before the call is
+  treated as may-live across it, and **no two objects of the function may be
+  merged** (every pair counts as may-overlapping for that activation). V4/V4b
+  are checked under the same assumption. Rare, defined, and cheap.
 - Dynamic allocas (non-entry, VLAs, `stacksave`/`stackrestore`): today's
   semantics, unchanged; never constrained, never folded.
 
@@ -162,7 +200,7 @@ accesses are admitted while the caller's instance is live.
 | access through the implicit range of a range-free object | defined |
 | `gep`/`ptrtoint`/`ptrtoaddr`/`icmp`/`select`/`bitcast` on any value | defined; the placement's address |
 | `frame.end` on a dead/foreign range | no-op |
-| range re-entry while live | UB (verifier-rejected first) |
+| range re-entry, or a range of the same object opened while another is live | UB (V4/V4b reject first) |
 | wildcard access without a live admitting exposure | UB |
 | two observations of one address relation in one execution | identical (one `Π`) |
 
@@ -171,8 +209,10 @@ accesses are admitted while the caller's instance is live.
 `Π` is valid iff:
 
 - **(M1)** for every `o1 ≠ o2` with `MayOverlap(o1,o2)`, extents are disjoint;
-- **(M2)** for every `(o1,o2) ∈ Constr`, and for `distinct` objects against every
-  other object, extents are disjoint;
+- **(M2)** for every object pair `(o1,o2) ∈ Constr` with `o1 ≠ o2`, and for
+  `distinct` objects against every other object, extents are disjoint (offset
+  observations between two pointers of one object need nothing: the object is
+  one extent);
 - **(M3)** the activation's frame is disjoint from globals, live heap, the
   dynamic area, and other live activations' frames;
 - **(M4)** alignment; zero-size objects may be non-unique.
@@ -193,8 +233,13 @@ comparison with a constant iff one of:
 1. `p == q` (same value / same constant offset): `true`;
 2. `(o1,o2) ∈ Constr` or `distinct(o1)`/`distinct(o2)`: `false`, with the
    existing in-bounds offset/size side conditions (`computePointerICmp`);
-3. cross-storage-class (object vs global / live heap / dynamic alloca /
-   `byval`/`dereferenceable` argument storage): `false`;
+3. cross-storage-class against a **permanent** class (globals, live heap
+   allocations with allocation-disjointness, dynamic allocas): `false`.
+   Argument storage (`byval`, `dereferenceable`) is deliberately excluded: a
+   later inlining turns it into a frame object, the justification would vanish
+   with no trace, and no constraint can name a foreign pointer. After inlining
+   the same comparison is an object-vs-object case and folds by rule 2 with its
+   own constraint;
 4. either operand `null`: existing rules.
 
 **Mutating** (only passes that may modify IR): if `MayOverlap(o1,o2)` — i.e.,
@@ -209,8 +254,9 @@ co-locate, consistently); wildcards and dynamic allocas are never folded.
 
 5. **Same-object different constant offsets**: because `o` is one contiguous
    extent, the addresses differ. The mutating fold inserts
-   `frame.separate(p,q)` (which also records that `o`'s internal offset relation
-   is observed, so independent splits are blocked, 2.6.4).
+   `frame.separate(p,q)` — an *offset observation* (2.2.3): it imposes nothing on
+   the placement and only records that `o`'s internal offset relation is
+   observed, so independent splits are blocked (2.6.4).
 
 **A fold never removes, weakens or re-points a constraint.** This is why
 `#131927` and `#169361` are impossible: the justification is an instruction.
@@ -223,28 +269,41 @@ constraint changes. No state beyond the range edit.
 
 ### 2.6.3 Shrink a range
 
-Opening later / ending earlier is sound iff the removed part contains no access
-to the object (no load/store/memintrinsic through its provenance on any path).
-No conservation bookkeeping is needed: any fold that consumed an overlap between
-the object and another one is already protected by its own `frame.separate`
-constraint (2.6.1); observations that were not folded read the placement and
-stay consistent by construction.
+Opening later / ending earlier is a weakening and needs **both**:
+
+1. the removed part contains no access to the object (no load/store/memintrinsic
+   through its provenance on any path);
+2. the separation the removed overlap implied for surviving observations is
+   preserved: either the object is **address-unobserved** (no surviving
+   `icmp`/`ptrtoint`/`ptrtoaddr`, no address-capturing call, no escaping store,
+   no `frame.separate` operand), or the pass materializes `frame.separate` for
+   every surviving observation that connected the object with an object it may
+   have overlapped in the removed part.
+
+Folds that consumed an overlap already wrote their own constraint (2.6.1), so
+they are never invalidated by a shrink; *unfolded* observations are exactly what
+condition 2 protects. The default is to decline when the object is observed;
+`-verify-frame-shrink` re-checks the condition in debug builds.
 
 ### 2.6.4 Split and merge objects
 
-- **Sub-extent access** does not exist: ranges cover whole objects. Smaller
-  lifetimes are expressed by separate objects (frontend or SROA).
-- **Independent split** (replace `%o` by new objects) and **identity merge**
-  (RAUW one object into another) change which addresses exist, so they are
-  allowed only when no surviving use can observe the difference: the object must
-  be **address-unobserved** — no `icmp`/`ptrtoint`/`ptrtoaddr` of a derived
+- Ranges cover whole objects; smaller lifetimes are expressed by separate
+  objects (frontend or SROA). One object has at most one live range at a time
+  (V4b).
+- **Independent split** (replace `%o` by new objects): allowed only when `%o`
+  is **address-unobserved** — no `icmp`/`ptrtoint`/`ptrtoaddr` of a derived
   pointer, no address-capturing call, no escaping store, and no
-  `frame.separate` operand. Constraints count as observations: this is what
-  keeps same-object offset folds stable (2.6.1 rule 5).
-- When an unobserved object is split, the pieces are new objects (no
-  constraints, no ranges inherited; the pass creates ranges for them if
-  needed). When an unobserved object is merged into another, the survivor keeps
-  its flags and constraints.
+  `frame.separate` operand. The pieces are new objects with fresh ranges; every
+  access of the original must be rewritten to a piece's range (or the pass
+  keeps the object). A constraint counts as an observation; this is what keeps
+  same-object offset folds stable (2.6.1 rule 5).
+- **Identity merge** (RAUW one object into another): allowed only when **both**
+  objects are address-unobserved **and** `¬MayOverlap(o1,o2)`. The second
+  condition concerns accesses, not addresses: merging two objects that may be
+  simultaneously live would put two live ranges on one storage, change what
+  loads observe, and violate V4b. The survivor keeps its `distinct` and
+  constraints; the merged-away object's constraints are rewritten (or are
+  vacuous if the survivor already satisfies them).
 
 ### 2.6.5 Constraint monotonicity
 
@@ -258,15 +317,22 @@ unreclaimed slot per folded comparison whose value later dies (`08` §8.2).
 
 The inliner must preserve the source's forced inequalities. Before inlining, an
 object of the callee and an object/value of the caller are in different live
-frames, so their addresses differ (M3) even if one is dead. After inlining both
-are in one frame, so:
+frames, so their addresses differ (M3) even if one of them is dead. After
+inlining both are in one frame, so:
 
-- objects/ranges/constraints of the callee are cloned (constraints clone with
-  their operands);
+- objects, ranges and constraints of the callee are cloned (constraints clone
+  with their operands; duplicates per pair are deduplicated);
 - for every comparison in the merged function that relates a cloned object's
-  address to a caller object/value, and for every pair of *address-observed*
-  cloned/caller objects (capture-based conservative case), the inliner inserts
-  `frame.separate`, unless M1 already covers the pair (ranges overlap);
+  address to a caller object/value, and for every pair of address-observed
+  cloned/caller objects (the conservative capture case), the inliner inserts
+  `frame.separate` in the entry block — **unless the separation is already
+  enforced by M1 under the same `MayOverlap` approximation the layout uses**
+  (2.2.2). Skipping a constraint because a *precise* relation finds no overlap
+  while the layout uses a *cheaper* relation would be unsound; the two must
+  share the approximation;
+- when the inliner materializes a range for a cloned object that had none, it
+  must rewrite that object's accesses to the new range value (or leave the
+  implicit whole-function range); otherwise defined accesses become poison/UB;
 - ranges live at a return get an `end` on each exit path; if an end cannot be
   inserted (critical edges, `musttail`), the range stays live (a widening).
 
@@ -274,14 +340,29 @@ are in one frame, so:
 constraint the layout could co-locate the pair and a comparison could change
 from `false` to `true`. The constraint is pessimistic only for observed,
 disjoint-range pairs; `captures(address)` refines "observed". Cross-call reuse
-of unobserved objects is unaffected.
+of unobserved objects is unaffected. The insertion cost is bounded by the
+number of compared/captured pairs at the call site (precision is an open
+problem, `08`).
 
-### 2.6.7 Late-created objects
+### 2.6.7 Other transformations that change address facts
 
-Objects created after some folds (by inlining, unrolling, heap-to-stack, SROA)
-behave like any object: they participate in the layout; comparisons involving
-them fold by 2.6.1 (inserting constraints) whenever they may overlap. There is
-no commit pass to re-run and no state to refresh.
+- **Late-created objects** (inlining, unrolling, SROA pieces): they behave like
+  any object; comparisons involving them fold by 2.6.1 (inserting their own
+  constraints) whenever they may overlap. No commit pass, no refresh.
+- **Storage-class changes** (heap-to-stack, `byval` materialization, stack
+  promotion): a fold may have used the *permanent* cross-class separation
+  (2.6.1 rule 3). A pass that changes an object's storage class must preserve
+  those claims: mark the resulting frame object `distinct` (or insert
+  constraints covering every comparison the old class justified). `distinct` is
+  the conservative choice; it costs reuse for converted objects only.
+- **Coroutine splitting**: the semantics is defined on the unsplit activation;
+  CoroSplit must preserve it — an object whose address lives across a suspend is
+  materialized in the coroutine frame, its ranges and constraints move with it,
+  and address stability across the suspend is guaranteed by `Π` (`05` §5.6).
+- **Sanitizers / SafeStack replacing an alloca with a call**
+  (`__asan_stack_malloc` etc.): the replacement storage becomes the object;
+  ranges and constraints keep their operands, or the pass declines and keeps the
+  alloca. A pass may not silently drop a constraint.
 
 ## 2.7 Constraint creation, in one place
 

@@ -59,6 +59,10 @@ Properties:
   by the V6 certificate.
 - **No shrinking, ever**: the layout never narrows a range; declared lifetime is
   respected. This is the change that kills `#132085` by construction.
+- **One approximation**: the layout, the inliner's "already separated" test
+  (`02` §2.6.6) and the V6 certificate use the same `MayOverlap` computation;
+  otherwise a constraint could be skipped that the layout does not enforce.
+- Same-object offset observations (`02` §2.2.3) impose nothing on the layout.
 
 ## 5.4 Inlining
 
@@ -82,8 +86,13 @@ Stack-size properties:
 - Cross-call reuse of unobserved objects is free; cross-call reuse of observed,
   disjoint-range objects is restricted by the constraints from step 2 — that is
   the price of preserving the source's forced inequalities.
-- The measured baseline (`+0.02 %` stack when the inliner's alloca merging was
-  disabled, because markers took over) is preserved in spirit.
+- The measured inliner baseline (`+0.02 %` stack when the inliner's alloca
+  merging was disabled, because markers took over) is preserved for unobserved
+  objects. For observed objects the conservative rule is **not free**: measured
+  on a minimal shape (four captured 1 KiB locals inlined once), the frame
+  doubles (1024 B → 2048 B). `captures(address)` precision and the number of
+  compared/captured pairs decide the real cost; it is an open measurement
+  (`08`).
 
 ## 5.5 Splits, merges, promotion
 
@@ -92,8 +101,11 @@ Stack-size properties:
 - **Independent split** (SROA): replace an object by new objects. Allowed only
   when the object is unobserved (no `icmp`/`ptrtoint`/`ptrtoaddr`/capture, and
   no `frame.separate` operand — the constraint is the observation that prevents
-  the fold-erasure loophole). Unobserved objects are exactly those for which
-  nothing about addresses can be observed, so splits are free.
+  the fold-erasure loophole). Today's SROA already declines to split allocas
+  whose addresses are used in non-load/store ways (measured: `-passes=sroa`
+  keeps the whole alloca when a `ptrtoint` or `icmp` observes it), so this is a
+  porting item, not a new regression; the visible difference is that a split now
+  always produces **new objects with their own ranges**, never sub-extent views.
 - **Identity merge**: same condition; the survivor keeps its flags and
   constraints.
 - **No sub-extent ranges**: lifetimes are per object; pieces of an object that
@@ -105,10 +117,12 @@ Stack-size properties:
 
 ## 5.6 Coroutine frames
 
-An object goes into the coroutine frame iff some of its ranges has a suspend
-point in its live region (a syntactic query). A range spanning a suspend keeps
-its value, provenance and address (`Π` is fixed per activation). This replaces
-the "presence of `lifetime.end`" heuristic (`#88806`) with an exact query.
+An object goes into the coroutine frame iff its **address lives across a
+suspend point**: a range of the object spans the suspend, or a pointer/exposed
+value derived from it is live before the suspend and the object has a live range
+after it. A range spanning a suspend keeps its value, provenance and address
+(`Π` is fixed per activation). This replaces the "presence of `lifetime.end`"
+heuristic (`#88806`) with a syntactic query on the range structure.
 
 ## 5.7 Measured cost
 
@@ -130,8 +144,12 @@ reuse from precise frontend ranges, and frontends that know tighter scopes
 (Julia's GC liveness, C++ temporaries) can declare them.
 
 The only deliberate optimization loss is the `#34450` "unescaped alloca vs
-arbitrary pointer" fold, which is unsound as implemented and not reproducible in
-this checkout.
+arbitrary pointer" fold, which is unsound as implemented; the fold itself is
+still present in this checkout, but the reported reproducer no longer manifests
+for unrelated loop-analysis reasons. An independent audit re-measured the
+first-use-off cost at +0.13 %/+0.39 % on different TU sets and +33 %/+50 %/+86 %
+on the pass's small patterns; the exact number must be re-measured with the
+real implementation and is recorded as an open item (`08`).
 
 ## 5.8 Constraint lifecycle
 

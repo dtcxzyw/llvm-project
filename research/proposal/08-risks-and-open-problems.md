@@ -27,8 +27,26 @@ maintain a partition; reclaiming it needs a "no surviving observation" proof
 **4. "The inliner's constraint insertion is conservative."**
 It bites only address-observed, disjoint-range pairs; `captures(address)` and
 `nocapture` refine it over time. The fallback (insert a constraint) is always
-correct and pessimizes only stack. Cross-call reuse of unobserved objects is
-unaffected.
+correct and pessimizes only stack. Measured on a minimal shape (four captured
+1 KiB locals inlined once) the frame doubles; the large-scale cost is an open
+measurement. Cross-call reuse of unobserved objects is unaffected.
+
+**5. "Shrinking is now constrained; does that block DSE-style narrowing?"**
+Condition 2 of 2.6.3 blocks shrinking an **address-observed** object unless the
+pass materializes the separations that surviving observations rely on. For
+unobserved objects nothing changed (the no-access proof suffices). Address-
+observed objects are exactly the ones whose lifetime carries the language's
+inequality guarantee, so this is the prescriptive position, not a defect. An
+instrumented checker (`-verify-frame-shrink`) makes violations visible.
+
+**5b. "Observedness appears in split/merge and shrink preconditions, and
+observation is erased by folds."**
+Fixed by construction: a `frame.separate` constraint *is* an operand use of
+both objects, so it keeps them "observed" for the preconditions even after the
+comparison folded. The same-object offset fold writes its own offset
+observation for exactly this reason, and a shrink that removes an overlap must
+either find the object unobserved or materialize the separations. Observedness
+remains a *rewrite precondition*, never a semantic property.
 
 **5. "Observedness appears in split/merge preconditions, and observation is
 erased by folds."**
@@ -47,9 +65,15 @@ extension (`08` §8.2).
 
 **7. "The verifier cannot check the fold⇒constraint discipline."**
 Correct, and it is the one core pass obligation. It is local to the fold helper
-and testable per fold site; the debug checker `-verify-frame-folds` re-runs the
-decision on surviving comparisons and catches constants whose justification is
-missing. The status quo has no such discipline at all.
+and testable per fold site; the instrumented checker `-verify-frame-folds`
+records each fold and verifies that its constraint exists at the end (a
+post-hoc scan of constants is impossible — their operands are gone). The status
+quo has no such discipline at all.
+
+**7b. "One constraint per compared pair may be numerous (the inliner's O(N·M).)"**
+Constraints are tiny, position-irrelevant instructions, deduplicated per pair;
+the inliner's insertion is bounded by the compared/captured pairs at the call
+site. Precision (`captures(address)`) and a budget are open measurements.
 
 **8. "Ranges are prescriptive, so the compiler cannot improve a too-wide
 frontend declaration."**
@@ -90,33 +114,41 @@ and stay orthogonal to non-address bits.
    can observe the pair (the folded value died and there is no other
    observation) would reclaim the residual waste. It needs an exact
    "observation" analysis; it must never be required for soundness.
-2. **Exact `MayOverlap` cost.** The per-pair product check is `O(V+E)` per pair;
-   the cheap may-live over-approximation is always available. Budgets/algorithms
-   for very large functions are unmeasured.
-3. **Inliner precision.** How much the capture-based conservative rule costs on
-   real code, and how much `captures(address)` recovers; measurement needed.
-4. **No sub-extents.** SROA field-level splitting of address-observed objects is
+2. **`MayOverlap` cost.** The exact form is the per-object subset automaton
+   (1–3 sites); the block may-live dataflow is the cheap sound form. Budgets and
+   algorithms for very large functions are unmeasured; the layout, inliner and
+   certificate must share one choice.
+3. **Inliner precision.** The conservative capture rule measured 2× frame on a
+   minimal four-1KiB-locals shape; how much `captures(address)` recovers on real
+   code is unmeasured.
+4. **Shrink materialization policy.** When an address-observed object's range is
+   shrunk, the pass may either decline (default) or materialize the lost
+   separations as constraints; which passes should do the latter needs
+   measurement (the instrumented checker exists).
+5. **No sub-extents.** SROA field-level splitting of address-observed objects is
    lost; if it matters, sub-extent ranges (`frame.range(%o, off, size)` with the
    intra-object concurrency rules) are the extension, at the cost of verifier
    and layout complexity.
-5. **Same-object offset folds (F2).** They insert a constraint between two GEPs;
-   the layout treats it as "the object is not split". A cleaner encoding
-   (an "offsets observed" mark) may be preferable if it shows up in profiles.
-6. **`parallel_alloca` and vectorizers.** Per-lane identity as separate objects
+6. **Same-object offset folds (F2).** They insert an offset observation between
+   two GEPs; a dedicated "offsets observed" mark may be preferable if it shows
+   up in profiles.
+7. **`parallel_alloca` and vectorizers.** Per-lane identity as separate objects
    or `distinct`; the canonical lowering needs a worked design once the RFC
    settles.
-7. **`#34450`-family folds.** Not covered; a shared-model
+8. **`#34450`-family folds.** Not covered; a shared-model
    `address_unpredictable` property is the only sound route, and it is
    heap-model work.
-8. **Cross-function constraints.** An interprocedural version could share
+9. **Cross-function constraints.** An interprocedural version could share
    storage across calls when objects are known dead at each other's live points;
    today only the inliner does this, per call site.
-9. **Frontend range precision.** The measured +0.71 % (first-use off, 21 TUs) is
-   an upper bound; the real cost depends on how precisely clang/Rust/Julia
-   declare scopes and on temporaries getting ranges (D74094).
-10. **Formal proofs.** Refinement lemmas of `02` §2.6 are hand proofs; llubi's
+10. **Frontend range precision and the addressing refactor.** The first-use-off
+    cost was re-measured at +0.13 %/+0.39 % on different TU sets (this proposal
+    initially reported +0.71 %). The bigger question is the addressing-layer
+    migration cost (every access through a range value); an incremental
+    migration path (implicit ranges) exists but the full port is unmeasured.
+11. **Formal proofs.** Refinement lemmas of `02` §2.6 are hand proofs; llubi's
     enumerating mode is the executable check. Miri/Alive2 are not authorities.
-11. **Sanitizer trap-vs-poison.** `#194940`'s convention remains: a trap on a
+12. **Sanitizer trap-vs-poison.** `#194940`'s convention remains: a trap on a
     dead load is stricter than the poison rule when the value is unused.
 
 ## 8.3 Comparison with the candidate designs
@@ -141,11 +173,19 @@ needs, written where the fold happens.
 
 ## 8.4 Residual risks, ranked
 
-1. **Fold discipline not verifier-checked** (tested and debug-checked).
+1. **Pass disciplines not verifier-checked** (fold ⇒ constraint; shrink
+   condition 2; inliner insertion) — all are local and instrumented by the
+   debug checkers (`03` §3.5), but they remain pass obligations.
 2. **Residual constraint waste** (bounded, reclaimable in future work).
-3. **Inliner conservatism** for observed, disjoint pairs (stack only).
-4. **Frontend range precision** (quality; frontends own it).
-5. **`MayOverlap` cost/completeness** (cheap sound form always available).
+3. **Inliner conservatism** for observed, disjoint pairs (measured 2× on a
+   minimal shape; large-scale cost unmeasured).
+4. **Frontend addressing-layer migration and range precision** (quality;
+   frontends own it; implied ranges are the fallback).
+5. **`MayOverlap` cost** and the shared-approximation requirement (cheap sound
+   form always available).
+6. **Shrink materialization policy** (decline vs materialize for observed
+   objects) needs a measurement-driven default.
 
-None of these is a soundness risk: correctness rests on M1/M2 of the final
-placements, re-checked by the layout certificate.
+The model's correctness rests on M1/M2 of the final placements plus the three
+disciplines above; no known hole remains in the placement rules themselves after
+the independent audits.
