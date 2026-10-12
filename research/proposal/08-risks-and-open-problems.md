@@ -13,10 +13,10 @@ partition, and the partition is monotone. This is what makes `#131927` and
 `#169361` structurally impossible rather than pass-discipline-dependent.
 
 **2. "A fold that reads a committed partition is fine, but who commits?"**
-`frame-commit`, an idempotent early pass whose default policy is "materialize
-every `MayCollide` pair as different groups (free, since the layout must
-separate them anyway) and merge everything else; split groups or assign groups
-to new objects when needed". Frontends may pre-assign groups. If the commit
+`frame-commit`, an idempotent early pass whose default policy is "colour every
+conflict (`MayCollide` or a frontend request) apart, leave conflict-free objects
+uncommitted (wildcard), and never merge two existing groups; split groups or
+colour new objects when needed". Frontends may pre-assign groups. If the commit
 never runs, the model is still sound (no alloca-alloca folds, maximal freedom,
 layout separates M1 pairs). So the commit is a pure optimization pass and its
 absence degrades quality, never soundness.
@@ -115,8 +115,9 @@ names also make the upgrade safe (no signature churn).
    the prototype measurement is the arbiter.
 2. **Commit policy tuning.** The optional "separate fold-valuable pairs"
    heuristic is off by default; whether some programs want it (and with what
-   cost model: object size, comparison weight, hotness) needs measurement. The
-   model is policy-agnostic.
+   cost model: object size, comparison weight, hotness) needs measurement.
+   Likewise, which compatible group a conflict-involved object joins is a pure
+   colouring-quality parameter. The model is policy-agnostic.
 3. **Independent splits for observed objects.** AGS forbids them unless the
    object is unobserved. A finer condition ("the surviving observations cannot
    distinguish the pieces") would recover some SROA cases; it needs an

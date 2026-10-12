@@ -64,11 +64,12 @@ the declared ranges, both of which are in the IR and verifier-checkable.
    that fold is deferred to late passes because an independent object split
    would invalidate it (2.6.4). Everything else is left to the machine.
 10. **`frame-commit`** is the only place where the partition is chosen. By
-    default it materializes exactly the `MayCollide` pairs as different groups
-    (free: the layout must separate them anyway) and merges the rest; it may
-    split groups and assign groups to uncommitted objects, but never merge two
-    existing groups. An optional cost-modeled policy can also separate
-    fold-valuable disjoint pairs.
+    default it colours the conflict graph (`MayCollide` ∪ frontend requests):
+    every conflicting pair ends up in different groups, and objects that
+    conflict with nobody stay **uncommitted** (wildcard: may share with
+    anything, no folds). It may split groups and assign groups to new objects,
+    but never merge two existing groups. An optional cost-modeled policy can
+    also separate fold-valuable disjoint pairs.
 11. **Reuse** is the layout problem `given (M1, M2, sizes, alignments)`: a
     deterministic packing pass places every object in the static frame. There is
     no shrinking, no use-interval heuristic, no marker matching, and

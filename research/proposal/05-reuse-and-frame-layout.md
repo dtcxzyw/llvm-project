@@ -38,39 +38,30 @@ matter for the dossier:
 
 ## 5.3 The commit's policy
 
-`frame-commit` (2.7) separates:
+`frame-commit` (2.7) is a greedy colouring of the **conflict graph**
+(`MayCollide` ∪ frontend-requested separations):
 
-1. every `MayCollide` pair among uncommitted objects — free, because M1 forces
-   the layout to separate them anyway; the group difference is what makes a
-   *fold* on such a pair stable against later range changes;
-2. every pair a frontend asked to separate (`distinct`, pre-assigned groups, an
-   explicit request);
-3. **optionally** (off by default), every pair whose comparison is
-   *fold-valuable*: with in-bounds constant offsets and known sizes, feeding a
-   use where a constant simplifies the code. This would trade storage for a
-   fold on a non-overlapping pair and is therefore **not** part of the default
-   policy (the project rule "folds only for overlapping lifetimes" is the
-   policy); the knob exists for cost-model experiments.
+1. every `MayCollide` pair is put in different colours — the colour difference
+   is what makes a *fold* on such a pair stable against later range changes
+   (M1 already forces the layout to separate them anyway);
+2. every requested separation is put in different colours (or `distinct`);
+3. objects that conflict with nobody are left **uncommitted** (wildcard): they
+   may share with anything, no fold is performed for them, and no extra
+   separation is created. Committing them is optional (a producer or a cost
+   model may want a deterministic sharing class or folds against a `distinct`
+   object).
 
-and merges everything else into groups (one group per connected component of
-the co-location graph). The policy is deterministic and idempotent; frontends
-can pre-assign groups or mark objects `distinct` to override.
-
-Two cost observations drive the default:
-
-- For pairs that `MayCollide`, separation is *free*: M1 would force the layout
-  to separate them anyway. The only thing the commit adds is that the fact is
-  readable by folds (and protected from later range changes).
-- For disjoint pairs, separation costs storage. The default therefore does not
-  separate them; they are merged and their comparison is evaluated by the
-  machine (both outcomes are possible in the source program, and every
-  observation reads the same placement).
+A conflict-involved object that is compatible with several colours is placed in
+one of them (first-fit; a cost model may choose): a partition cannot keep all
+sharing options of such an object, and that is the only price of materializing
+the conflicts. It is confined to the objects that need folding.
 
 The measured fold (`05` §5.2.1, the inlined self-assignment) is case 1, so it is
-preserved at zero storage cost. The disjoint-scope comparisons of `#107975` are
-case 3; leaving them unfolded is the *correct* default: folding them was exactly
-the reported unsoundness. A frontend or a heuristic may opt into separation for
-such pairs when the storage is cheap relative to the comparison.
+preserved. The disjoint-scope comparisons of `#107975` conflict with nobody and
+are therefore not folded — the *correct* default: folding them was exactly the
+reported unsoundness. A frontend or a cost-modeled policy may opt into
+separating such pairs anyway when the storage is cheap relative to the
+comparison.
 
 ## 5.4 The layout
 

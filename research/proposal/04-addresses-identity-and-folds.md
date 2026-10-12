@@ -71,16 +71,17 @@ Consequences:
   justification of any performed fold remains true for the rest of the
   compilation.
 - **The "fold only for overlapping lifetimes" rule of the project is the default
-  policy**: `frame-commit` materializes exactly the `MayCollide` pairs as
-  different groups and merges everything else unless a frontend asks otherwise
-  (`distinct`, pre-assigned groups, or an explicit separation request). Folds
-  therefore fire for: may-colliding pairs (F3, and the fact is the committed
-  group difference), frontend-requested separations (F3), cross-class pairs
-  (F4), and pure arithmetic (F1). Non-overlapping pairs are merged by default:
-  they may or may not be equal at run time, every observation reads the same
-  placement, and no fold commits them. An optional cost-modeled "separate
-  fold-valuable disjoint pairs" policy exists and is sound, but it is not the
-  default (`05` §5.3).
+  policy**: `frame-commit` puts every `MayCollide` pair (the liveness-forced
+  separations) and every requested separation in different groups, and leaves
+  conflict-free objects uncommitted (wildcard: they may share with anything,
+  and no fold is performed for them). Folds therefore fire for: may-colliding
+  pairs (F3, and the fact is the committed group difference),
+  frontend-requested separations (F3), cross-class pairs (F4), and pure
+  arithmetic (F1). Non-overlapping pairs conflict with nobody and stay
+  uncommitted by default: they may or may not be equal at run time, every
+  observation reads the same placement, and no fold commits them. An optional
+  cost-modeled "separate fold-valuable disjoint pairs" policy exists and is
+  sound, but it is not the default (`05` §5.3).
 
 ## 4.3 Stability: lemmas
 
