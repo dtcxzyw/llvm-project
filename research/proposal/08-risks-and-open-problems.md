@@ -13,13 +13,15 @@ partition, and the partition is monotone. This is what makes `#131927` and
 `#169361` structurally impossible rather than pass-discipline-dependent.
 
 **2. "A fold that reads a committed partition is fine, but who commits?"**
-`frame-commit`, an idempotent early pass whose default policy is "colour every
-conflict (`MayCollide` or a frontend request) apart, leave conflict-free objects
-uncommitted (wildcard), and never merge two existing groups; split groups or
-colour new objects when needed". Frontends may pre-assign groups. If the commit
-never runs, the model is still sound (no alloca-alloca folds, maximal freedom,
-layout separates M1 pairs). So the commit is a pure optimization pass and its
-absence degrades quality, never soundness.
+`frame-commit`, an idempotent early pass whose default policy is "materialize
+the **fold-relevant** conflicts (a pair that `MayCollide` and that a live
+comparison compares) in different groups; leave a conflicting pair that no
+comparison uses uncommitted (M1 protects it while the overlap lasts, and the
+storage comes back once the overlap is gone); never merge two existing groups;
+split groups or colour new objects when needed". Frontends may pre-assign
+groups. If the commit never runs, the model is still sound (no alloca-alloca
+folds, maximal freedom, layout separates M1 pairs). So the commit is a pure
+optimization pass and its absence degrades quality, never soundness.
 
 **3. "Committing early fossilizes reuse."**
 The partition is computed with the exact `MayCollide` (not intervals, not first

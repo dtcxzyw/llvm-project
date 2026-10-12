@@ -38,30 +38,42 @@ matter for the dossier:
 
 ## 5.3 The commit's policy
 
-`frame-commit` (2.7) is a greedy colouring of the **conflict graph**
-(`MayCollide` ∪ frontend-requested separations):
+`frame-commit` (2.7) materializes **fold-relevant conflicts**: pairs that
+`MayCollide` *and* that a live equality/inequality comparison compares (directly
+or through `ptrtoint`).
 
-1. every `MayCollide` pair is put in different colours — the colour difference
-   is what makes a *fold* on such a pair stable against later range changes
-   (M1 already forces the layout to separate them anyway);
-2. every requested separation is put in different colours (or `distinct`);
-3. objects that conflict with nobody are left **uncommitted** (wildcard): they
-   may share with anything, no fold is performed for them, and no extra
-   separation is created. Committing them is optional (a producer or a cost
-   model may want a deterministic sharing class or folds against a `distinct`
-   object).
+1. every fold-relevant pair is put in different colours — the colour difference
+   is what makes the fold stable against later range changes (M1 already forces
+   the layout to separate them while the overlap lasts);
+2. pairs a frontend asked to separate (`distinct`, pre-assigned groups) are
+   constraints and are respected as such;
+3. a `MayCollide` pair that **no comparison uses** is deliberately **left
+   uncommitted**: M1 keeps the layout from co-locating it while the overlap
+   lasts, and if the overlap later disappears (a legal shrink, dead-path
+   deletion) the layout merges the pair and the storage comes back. Only
+   fold-relevant pairs pay the permanent-separation cost;
+4. objects untouched by fold-relevant conflicts stay `⊥` (wildcard): they may
+   share with anything, no fold claims anything about them.
 
 A conflict-involved object that is compatible with several colours is placed in
 one of them (first-fit; a cost model may choose): a partition cannot keep all
 sharing options of such an object, and that is the only price of materializing
-the conflicts. It is confined to the objects that need folding.
+the folds. It is confined to the objects that need folding.
 
 The measured fold (`05` §5.2.1, the inlined self-assignment) is case 1, so it is
-preserved. The disjoint-scope comparisons of `#107975` conflict with nobody and
+preserved. The disjoint-scope comparisons of `#107975` do not `MayCollide` and
 are therefore not folded — the *correct* default: folding them was exactly the
 reported unsoundness. A frontend or a cost-modeled policy may opt into
 separating such pairs anyway when the storage is cheap relative to the
 comparison.
+
+**Why re-merging is not an option.** If a later transformation removes a
+fold-relevant pair's overlap, the colour difference stays: re-merging would add
+co-location freedom for a pair whose comparison was already folded to a
+constant, which is precisely the `#131927`/`#169361` failure. The cost of a
+disappeared fold-relevant overlap is at most one unreclaimed slot; the cost of
+re-merging is a miscompile class. Non-fold-relevant pairs are never separated in
+the first place, so they do not have this cost at all.
 
 ## 5.4 The layout
 

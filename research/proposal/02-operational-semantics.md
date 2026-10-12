@@ -361,11 +361,15 @@ A consequence worth stating explicitly: a pair that the *liveness* relation
 forces apart (a `MayCollide` pair, e.g. `#132085`) is **not** foldable while
 uncommitted, precisely because the liveness fact is revocable — a later range
 change can remove the collision (F6). The default pipeline runs `frame-commit`
-before folding, and the commit materializes every such pair as different
-groups; from then on the pair is foldable (F3) and the fact is permanent.
-Passes that create objects after the commit (2.6.8) run the commit again before
-folding them. An uncommitted object is therefore a missed fold, never a wrong
-one.
+before folding, and the commit materializes every **fold-relevant** such pair —
+one that the function actually compares — as different groups; from then on the
+comparison folds (F3) and the fact is permanent. A `MayCollide` pair that no
+comparison uses is **not** materialized: M1 already keeps the layout from
+co-locating it while the overlap lasts, and once the overlap disappears (a legal
+shrink or dead-path deletion) the pair can share storage again — no separation
+is fossilized for a pair that no fold needs. Passes that create objects after
+the commit (2.6.8) run the commit again before folding them. An uncommitted
+object is therefore a missed fold, never a wrong one.
 
 ### 2.6.2 Extend a range
 
@@ -391,11 +395,10 @@ It is therefore allowed only when the pass proves **both**:
 1. the removed part contains no access to the object (no load/store/memintrinsic
    through the object's provenance on any path);
 2. for every object `o'` that was colliding with `o` only inside the removed
-   part and for every surviving address observation connecting them, the
-   separation is preserved — concretely: either the observation is dead, or
-   `¬CoLocatable(o,o')` is already committed (different groups / `distinct`; the
-   default commit does this for all `MayCollide` pairs), or the pass commits it
-   now by **splitting `o`'s group** (a refinement, always available).
+   part: every surviving address observation connecting them is dead, or
+   `¬CoLocatable(o,o')` is already committed (the fold-relevant pairs are
+   materialized by the default commit), or the pass commits it now by
+   **splitting `o`'s group** (a refinement, always available).
 
 In practice condition 2 is free for any pair the commit had seen, so the
 common case reduces to the no-access proof, exactly like a store's lifetime
@@ -500,8 +503,8 @@ Uncommitted objects:
 - may co-locate with any other non-`distinct` object — grouped or uncommitted —
   as long as M1 does not force separation (the wildcard rule of 2.2.3);
 - enable no folds (there is no committed fact to read);
-- are left uncommitted by a `frame-commit` run unless they are
-  conflict-involved (2.7) or a producer commits them explicitly.
+- are left uncommitted by a `frame-commit` run unless they are touched by a
+  fold-relevant edge (2.7) or a producer commits them explicitly.
 
 The pipeline runs `frame-commit` again after late object-creating passes when
 folds are wanted; a run never changes existing groups.
@@ -512,56 +515,75 @@ Input: a function whose objects may be uncommitted. Output: the same function
 with group operands on the objects it commits. Algorithm (deterministic):
 
 1. Collect the uncommitted objects `U`. If `U` is empty, stop.
-2. Compute the **conflict graph**: an edge `(o1,o2)` iff `MayCollide(o1,o2)`
-   (the liveness relation forces their separation) or a frontend requested
-   their separation. A safe over-approximation of `MayCollide` may be used (it
-   can only add conflicts, i.e. separate more). Existing groups and `distinct`
-   are pre-coloured constraints, not nodes to recolour.
-3. Objects not touched by any conflict edge are **left uncommitted** by default.
-   Committing them would add separations that the liveness relation does not
-   require, and no fold is wanted for them (they may legally share; the project
-   rule folds only overlapping lifetimes). A producer or a cost model may
-   commit them anyway, e.g. to fix a deterministic sharing class or to obtain
-   folds against a `distinct` object.
-4. For the conflict-involved uncommitted objects, compute a proper **colouring**
-   in deterministic (definition) order over the palette = the existing groups
-   plus fresh colours:
-   - a colour is *compatible* with `o` iff none of its members has a conflict
-     edge to `o`;
+2. Compute `MayCollide` among them (a safe over-approximation may be used: it
+   can only add conflicts). An edge `(o1,o2)` is **fold-relevant** iff
+   `MayCollide(o1,o2)` **and** the function contains a live equality/inequality
+   comparison between the two objects (directly, or through `ptrtoint` values
+   that can be re-fused). Only fold-relevant edges are materialized as groups:
+   - correctness does not depend on the group, because M1 already forces the
+     layout to separate a `MayCollide` pair while the overlap lasts;
+   - a `MayCollide` pair that no comparison uses is deliberately **not**
+     materialized, so that if the overlap later disappears (a legal range
+     shrink, dead-path deletion) the pair can share storage again — no
+     separation is fossilized for a pair no fold needs;
+   - a fold-relevant pair *is* materialized, and then the separation must
+     persist for the fold to stay sound (`#131927`, `#169361`).
+   Existing groups and `distinct` are pre-coloured constraints, not nodes to
+   recolour.
+3. Objects not touched by any fold-relevant edge are **left uncommitted** by
+   default (the wildcard state: they may co-locate with anything non-`distinct`,
+   M1 still protects every overlap, and no fold claims anything about them). A
+   producer or a cost model may commit them anyway, e.g. to fix a deterministic
+   sharing class or to obtain folds against a `distinct` object.
+4. For the objects touched by fold-relevant edges, compute a proper
+   **colouring** in deterministic (definition) order over the palette = the
+   existing groups plus fresh colours:
+   - a colour is *compatible* with `o` iff none of its members has a
+     fold-relevant edge to `o`;
    - the first compatible existing group in definition order wins (this keeps
      co-location with that group's members; a cost model may choose a different
      compatible group);
    - if no existing group is compatible, `o` starts a **fresh colour**; objects
      processed earlier in the same run may share that fresh colour when they are
-     pairwise conflict-free (this preserves their sharing).
-   All conflict edges therefore end up between different colours; that colour
-   difference is the committed fact (F3) and it survives every later
-   transformation.
+     pairwise compatible (this preserves their sharing).
+   Every fold-relevant edge therefore ends up between different colours; that
+   colour difference is the committed fact (F3) and it survives every later
+   transformation. `MayCollide` pairs that are not fold-relevant are *not*
+   colour-constraints — the layout's M1 handles them and they may share as soon
+   as the overlap is gone.
 5. Rewrite the objects' group operands accordingly. `distinct` is never added
    here unless a frontend requested it (2.7.1).
 
-Two properties of this default deserve emphasis:
+Three properties of this default deserve emphasis:
 
-- **The choice is driven by conflicts, not by observations.** A pair is coloured
-  apart exactly when it may collide (or was requested to be separate), so the
-  project rule "a comparison folds to `false` only when the live ranges overlap"
-  becomes a fact of the committed IR, and the fold is stable: the colour
-  difference survives any later range change (`#131927`, `#169361`). The layout
-  had to separate such a pair anyway (M1), so no *required* sharing is lost.
-- **A partition cannot keep every sharing option.** A conflict edge is a
+- **The choice is driven by comparisons, not by liveness alone.** A pair is
+  coloured apart exactly when it may collide *and* some live comparison folds
+  with it, so the project rule "a comparison folds to `false` only when the live
+  ranges overlap" is the default, and the fold is stable: the colour difference
+  survives any later range change (`#131927`, `#169361`).
+- **Later optimizations cannot invalidate anything.** If a later transformation
+  removes a `MayCollide` edge: a fold-relevant pair keeps its colour difference
+  (that is what makes the already-folded constant sound, and the cost is at most
+  one unreclaimed slot); a non-fold-relevant pair was never separated, so the
+  layout simply merges it as soon as M1 stops requiring separation. Groups are
+  never re-merged in either case, which is what keeps every performed fold
+  stable.
+- **A partition cannot keep every sharing option.** A fold-relevant edge is a
   pairwise requirement; a partition represents it by putting the two objects in
-  different colours, and then an object that is conflict-involved somewhere and
+  different colours, and an object that is touched by such an edge and
   compatible with several colours can only keep co-location with one of them
   ("same address" is an equivalence relation within one execution; AGS has no
-  pairwise-separation primitive). Conflict-free objects stay `⊥` and keep all
-  their sharing options, so the cost is confined to the objects that need
-  folding. Choosing compatible existing colours first minimizes it; the residue
-  is a colouring-quality question, the same one every stack colourer faces.
+  pairwise-separation primitive). Objects untouched by fold-relevant edges stay
+  `⊥` and keep all their sharing options, so the cost is confined to the objects
+  that need folding. Choosing compatible existing colours first minimizes it;
+  the residue is a colouring-quality question, the same one every stack colourer
+  faces.
 
-`frame-commit` is idempotent, monotone, and cheap: one `MayCollide` computation
-plus a greedy colouring. Its quality (how much storage sharing it finds) is a
-pure optimization quality; its correctness (never co-locating a `MayCollide`
-pair) is enforced twice (here and by the layout).
+`frame-commit` is idempotent, monotone, and cheap: one `MayCollide` computation,
+a scan for live comparisons, and a greedy colouring. Its quality (how much
+storage sharing it finds) is a pure optimization quality; its correctness (never
+co-locating a `MayCollide` pair on a path where a fold claimed otherwise) is
+enforced by the commit and by the layout's M1.
 
 Optional frontend control: a frontend that knows better can emit groups itself,
 can mark objects `distinct`, and can ask the commit to be conservative for
