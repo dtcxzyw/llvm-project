@@ -255,6 +255,12 @@ meta-arguments.
   store is UB. Rationale: loads from allocas are speculatable, stack coloring
   is compatible with poison. The open consequence: sanitizer instrumentation
   and GVN PRE (#194940, #132952) need to be taught the new rule.
+- **2025-11, Discourse t/88931** — a frontend author asks whether nested
+  `lifetime.start` regions for one alloca are valid after its output was
+  optimized into that shape; the answer is that the markers are not
+  reference-counted (the first `end` takes effect) while the verifier accepts
+  the IR. A fresh, independent confirmation that producers cannot express
+  nested scopes and that the verifier cannot help.
 - **2025-12, #163936** — LangRef: pointer `icmp` compares only address bits
   (`ptrtoaddr`), motivated by CHERI/AMDGPU fat pointers; does not address
   alloca identity.
@@ -264,6 +270,22 @@ meta-arguments.
   "annoying but probably unavoidable"; `parallel_alloca` avoids lifetime
   intrinsics entirely; efriedma: "instructions don't have identity: they can
   be cloned/merged/etc." and proposes an anchor token).
+- **2025-08, #153917 / #185646** — the upgrade-path cost of the marker
+  changes: trunk cannot build with an LLVM 21 host when AutoPGO mixes old
+  (two-argument) bitcode with the new (one-argument) intrinsic signature;
+  LLVM 21.1's clang cannot read bitcode containing the new single-argument
+  markers. Both are direct evidence for the "existing IR needs an upgrade
+  path" budget item (04 C12).
+- **2026-05, #196468 / #196542** — `setjmp`/`longjmp`: StackColoring merged
+  slots on disjoint paths without accounting for `returns_twice` call sites
+  (a slot escaped before the `longjmp` and was reused after control
+  returned). Fixed by treating all slots conservatively in functions that
+  expose `returns_twice`.
+- **2026-04→09, #191909 / #160640** — more marker bookkeeping in passes: the
+  mem2reg rewrite now replaces each marker with `store undef` so promotion can
+  reason about the lifetime boundary, and ControlHeightReduction now drops
+  lifetime annotations where it cannot preserve them (the same "delete the
+  annotation" pattern as #149310's follow-ups).
 - **2026-06→08, Discourse t/91106 (`Allocator Provenance Model`)** — the heap
   mirror of the problem: `address_unpredictable` and `alloc_disjoint` become
   explicit `allockind` properties, decoupled from `noalias`; "assumptions about
@@ -274,6 +296,10 @@ meta-arguments.
   fixed by treating markers as may-alias clobbers; the marker-hoisting
   miscompile in EarlyMachineLICM fixed by declaring `LIFETIME_*` not safe to
   move.
+- **2026-08, Discourse t/91675** — SCEV represented `ptrtoint` as
+  `ptrtoaddr`, losing provenance when expanding SCEVs back to IR; another
+  instance of the address/provenance split being load-bearing for the
+  semantics, fixed by dropping the shortcut.
 - **2026-10, #230810 (`llubi`)** — dtcxzyw, on LLVM's new interpreter:
   "The real problem is the provenance of stack objects across their 'alive
   ranges' … I guess the final solution is to make `lifetime.start` return a
@@ -315,9 +341,12 @@ Each entry: idea, sources, status/failure reason.
   not hints.
 - Failure reasons: markers can be moved/deleted/shrunk by optimization; the
   backend shrinks use ranges anyway (`lifetime-start-on-first-use`); inlining
-  creates overlapping ranges for one instruction; the model must then forbid
-  the many transformations that currently move markers (#131927/#169361 show
-  the observedness dependency).
+  creates overlapping ranges for one instruction; marker *multiplicity*
+  silently switches the backend between the first-use regime (one pair) and a
+  conservative marker-based regime (more than one pair), so the declared
+  regions are not what the consumer reads (`05` §5.1.5); the model must then
+  forbid the many transformations that currently move markers (#131927/#169361
+  show the observedness dependency).
 - Status: this is what the current LangRef half-heartedly says; nobody can
   implement it with the current syntactic carriers.
 
@@ -353,6 +382,12 @@ Each entry: idea, sources, status/failure reason.
   interaction with `sret` (where the identity is the caller's storage);
   optimization potential lost for tagged (typically escaped) allocas.
 - Status: not implemented; closest to a consensus direction on the LLVM side.
+  The only mechanism by which a marker-based tag prevents reuse *today* is the
+  "degenerate slot" switch (a second marker pair makes StackColoring use the
+  declared regions), and the protection does not survive one InstCombine run
+  that removes the empty tag pairs (verified: `reproducers/ir/24`,
+  #131927). Any tag design therefore needs both verifier-enforced marker
+  preservation and the backend's region semantics to actually read the tag.
 
 ### P5. `malloc`/`free`-style properly nested (de)allocations
 
@@ -427,8 +462,11 @@ Each entry: idea, sources, status/failure reason.
   be introduced by optimizations (loop versioning creates `ptrtoint`s); the
   frontend has to set it correctly; needs a consistency regime across all
   observations.
-- Status: not adopted for allocas; adopted for heap in the 2026 provenance RFC
-  (`allockind("alloc")` + `address_unpredictable`, `alloc_disjoint`).
+- Status: not adopted for allocas; proposed for heap in the 2026 provenance
+  RFC (`address_unpredictable`, `alloc_disjoint`). Those properties are *not*
+  in this checkout: there is no `address_unpredictable`/`alloc_disjoint`
+  attribute and no `llvm.provenance.*` intrinsic anywhere in the tree, so the
+  RFC is a design document, not an implemented model.
 
 ### P10. Heap allocator provenance model (framework to align with)
 
@@ -440,7 +478,8 @@ Each entry: idea, sources, status/failure reason.
   (`address_unpredictable`, `alloc_disjoint`); masked permissions behave like
   allocas after `lifetime.end`; nested allocations with deallocated parents
   are UB for now.
-- Status: RFC with planned implementation; orthogonal to the stack problem but
+- Status: RFC with planned implementation (none of the proposed intrinsics
+  or attributes exist in this checkout); orthogonal to the stack problem but
   likely the framework the stack solution must fit into ("this RFC explicitly
   mentions allocas/globals as things that allocations can overlap with").
 
@@ -507,3 +546,9 @@ Each entry: idea, sources, status/failure reason.
    sanitizers) and new allocation forms (`structured.alloca`,
    `parallel_alloca`) all have to agree; the current model is patched
    differently in each (drop markers here, keep them there).
+7. **"Any guarantee must survive canonicalization."** The current model lets
+   one pass add a marker pair as a guarantee and the next pass delete it as an
+   empty range (the tag proposal vs. #131927), or lets the number of marker
+   pairs decide which backend regime applies (`05` §5.1.5). A design that
+   carries semantic weight in marker *placement* must make that weight
+   visible to, and preservable by, every pass — or not carry it there.

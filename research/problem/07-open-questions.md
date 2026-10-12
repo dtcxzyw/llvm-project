@@ -53,7 +53,10 @@ The positions:
   outcomes are legal. (Similar to how e.g. two different functions may or may
   not compare equal.)" This position has no operational model for inlining
   (tmiasko: a function without markers must keep its behavior after inlining,
-  where lifetimes suddenly overlap).
+  where lifetimes suddenly overlap). Later in the same thread nikic concedes:
+  "Anyway, my assumption about how this is supposed to work is probably wrong.
+  In any case, we should explicitly document the semantics in LangRef." —
+  i.e. neither position claims the status quo is adequately specified.
 - **tmiasko's requirement**: "the entire purpose of lifetime intrinsics is for
   them to be sufficient for merging stack slots, it must be possible to observe
   distinct allocas having the same address, and LangRef needs clarification"
@@ -89,6 +92,18 @@ required for the same alloca across live periods (coroutines assume yes)?
   overlapping markers; `#131927` proves the reverse transform is observable;
   `#169361` proves the whole notion is time-travel-sensitive (a never-executed
   path changes the answer).
+- Marker *multiplicity* is what the backend actually reads: one pair per slot
+  enables first-use narrowing; more than one pair switches the slot to the
+  conservative marker-based regime (`StackColoring.cpp`, "degenerate slots").
+  Inlining itself produces multiplicity (one start, one end per exit path;
+  `reproducers/ir/23`), and InstCombine freely deletes empty pairs
+  (`reproducers/ir/24`), so "how many markers a slot has" is not a stable
+  property of the program either.
+- Outside the marker world, "live" is also undefined for dynamic allocas:
+  `stacksave`/`stackrestore` lets two marker-free allocas occupy the same
+  address while the fold treats them as unequal
+  (`reproducers/ir/22-stackrestore-dynamic.ll`), so any liveness criterion
+  based on markers alone is incomplete.
 - The strongest constraint on changes: Ralf Jung's monotonicity rule
   (llvm-dev 2021, quoted in `04` C2) — a lifetime change is illegal if it adds
   new observable behavior, e.g. shrinking two overlapping lifetimes (which
@@ -118,14 +133,26 @@ once made (cf. Q5)?
   `freeze` is the documented way to make a non-deterministic value stable),
   but the miscompilations are exactly repeated-evaluation inconsistencies.
 - Pointer values after death: zap (C-style) or persist (Rust)? (Q6)
+- What do *repeated/nested* starts mean? LangRef says a second start resets
+  the contents and (for a dead object) reuses the address, but it defines no
+  reference counting and no nesting. Discourse t/88931 shows a real producer
+  emitting nested starts for one alloca after optimization; the accepted
+  reading is that the first `end` takes effect and the later access is UB,
+  and the verifier accepts the IR. A design that wants nested scopes needs an
+  explicit operation (a fresh token/regime), not repeated markers.
 
 ## Q5. Must the compiler commit to its non-deterministic choices?
 
 Ralf's criterion (t/57244): folding implies committing; "the compiler must
 stick to that choice". The counterexamples where LLVM does not:
-jdoerfert's outlining example, nikic's dead-branch example in #45725,
+jdoerfert's outlining example, Ralf's dead-branch example in rust#107975,
 `foldAllocaCmp`'s loop use (#34450), and the malloc address guessing
-inconsistency (#54002). The mechanism for committing is unspecified: a
+inconsistency (#54002). Current status of the examples: #34450's reproducer
+is accidentally fixed (unrelated loop analysis), #54002's contradiction is
+not constructible because the fold requires the other observer to be a
+non-capture (`reproducers/ir/20`), but the commitment criterion itself is
+still not enforced anywhere; the #169361 pattern (a never-executed path
+changing the address relation) remains live (`reproducers/ir/10`). The mechanism for committing is unspecified: a
 layout decision? an attribute? a global analysis?
 
 Related: is there a difference between "the program's behavior is
@@ -205,6 +232,12 @@ runtime control flow"— which would forbid `goto` patterns that C requires
 (and is that always sound)? Is a verifier error the right reaction to IR
 produced by earlier passes (#167733, #151785), or should the passes be
 required to preserve the invariants?
+Two new data points: clang already suppresses markers for `goto`-bypassed
+declarations (PR28267) instead of emitting unbalanced regions, and a
+downstream producer was surprised by nested starts that the verifier accepts
+(t/88931). If a property is to be enforced, it must first be *producible*:
+neither frontends (goto, nested scopes) nor optimizations (empty-pair
+removal) can currently guarantee a nontrivial invariant.
 
 ## Q10. How does the model interact with EH, unwinding, and `setjmp`?
 
@@ -248,7 +281,9 @@ reconciled with SROA/registers (`alloca` becoming SSA values has no address)?
 The 2025–2026 framework distinguishes address capture from provenance escape
 (`captures`, `ptrtoaddr`, allocator provenance). Pointer `icmp` is address
 capture; lifetime is (partly) provenance; the alloca identity problem spans
-both. Open: which operations are allowed to observe identity
+both. The split is not yet stable even in the middle end: SCEV used to parse
+`ptrtoint` as `ptrtoaddr`, silently dropping provenance on re-expansion
+(Discourse t/91675, fixed by removing the shortcut). Open: which operations are allowed to observe identity
 (`ptrtoint`? `ptrtoaddr`? `icmp`? `memcmp` of bytes?), and can an alloca
 identity be defined purely in terms of address bits once `ptrtoaddr` and
 `captures(address)` exist? The current answer — `icmp` compares `ptrtoaddr`

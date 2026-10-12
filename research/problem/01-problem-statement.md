@@ -155,11 +155,17 @@ same comparison".
 3. **The markers are simultaneously load-bearing and optimizable.** Because
    the markers are ordinary calls on ordinary values:
    - they can be moved and deleted: `InstCombine` deletes empty start/end pairs
-     (#131927); GVN can rewrite the pointer operand to a different alloca
-     (#151785); JumpThreading can create PHIs of lifetimes (#167733);
-     SimplifyCFG can speculate loads across them (#141892); LICM can hoist
-     stores out of them (#51838); GVN PRE can hoist loads above
-     `lifetime.start` (#194940, #132952).
+     (#131927, **still live**: `removeTriviallyEmptyRange` has no captured
+     escape hatch in this checkout); GVN operand rewriting to a different
+     alloca (#151785) and JumpThreading PHIs of lifetimes (#167733) were
+     **fixed** by restoring/dropping markers; SimplifyCFG load speculation
+     across markers (#141892) was **resolved by the poison-load
+     specification** (speculated loads are legal because the load is poison
+     outside the lifetime); the LICM store-promotion case (#51838) could not
+     be reproduced from a defined program in this checkout (see `03` C4);
+     GVN PRE above `lifetime.start` (#194940, #132952) is **fixed** (MDA now
+     treats the markers as clobbers; verified in
+     `reproducers/ir/21-gvn-hoist-194940.ll`).
    - they can be hidden from consumers: the backend resolves the pointer
      through `GetUnderlyingObjects` with a depth limit, so deeply cast pointers
      silently lose markers (#16467); passes that clone code can introduce
@@ -197,7 +203,7 @@ same comparison".
 
 6. **No pass-local fix exists.** Restricting the fold to "overlapping
    lifetimes" requires reasoning about dynamic liveness under optimization;
-   nikic's counterexample in the #45725 thread shows the criterion is unstable
+   Ralf Jung's counterexample in rust#107975 shows the criterion is unstable
    (a fold can be justified under the current IR, then the lifetime markers
    change meaning as a result of other optimizations, then coloring reuses the
    storage). Disabling coloring loses stack size and breaks the purpose of the
@@ -222,11 +228,32 @@ because it is the strongest evidence that the problem is genuinely hard.
   not possible to infer the attribute from the function body due to potential
   derefinement of `linkonce_odr` linkage."
 
-- **"Just make the fold lifetime-aware."** nikic's counterexample in #45725:
+- **"Just make the fold lifetime-aware."** The instability counterexample is
+  **Ralf Jung's** (rust#107975, 2023-02-22; not nikic's and not in #45725):
   `if (C) { start(A); end(A); start(B); end(B); } else { start(A); start(B);
   end(A); end(B); } A == B` — dead-code elimination on `C` can convert
   overlapping lifetimes into non-overlapping ones *after* the fold has been
   justified, so the fold's precondition is not stable under optimization.
+  **nikic's own counterexample** (same thread, later the same day) is the
+  empty-pair sequence: a comparison that is valid under "both live" becomes
+  invalid once InstCombine removes the now-empty `start(B); end(B)` pair,
+  because the two lifetimes become disjoint and may then share storage. Both
+  sequences are executable in this checkout: `reproducers/ir/10` deletes the
+  only overlapping path through `llvm.assume`, `reproducers/ir/09` deletes the
+  overlapping prefix pair.
+
+- **"Fold only when neither alloca has lifetime markers."** This keeps more
+  optimization than removing the fold (C++ locals usually have markers, so
+  the 7zip-style fold is lost either way), but it is still unsound for
+  dynamic allocas: with `stacksave`/`stackrestore`, two marker-free allocas
+  in different blocks share an address at run time while the fold says they
+  are unequal (verified: `reproducers/ir/22-stackrestore-dynamic.ll`, `lli`
+  exits 1 on the unfolded program and 0 on the folded program). The
+  InstSimplify comment acknowledges exactly this hole ("if there's an
+  @llvm.stackrestore dynamically in between two allocas, they may have the
+  same address") and any local predicate must therefore also exclude
+  `stacksave`/`stackrestore` and non-entry allocas — while still not
+  regaining the measured 7zip fold.
 
 - **"Emit markers in a canonical, balanced form and verify it."** Requires
   frontends to insert control flow for jumps over initializers (#28641) and to

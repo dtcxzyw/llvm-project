@@ -237,7 +237,19 @@ must be able to satisfy it
 - The proposed rules are violated in the wild by Polly (conditional start,
   SPEC 444.namd miscompile), by clang itself (`goto` over a scope, #28641), and
   by ASan (`__asan_stack_malloc_N` replaces allocas but keeps markers,
-  Juneyoung in t/57244).
+  Juneyoung in t/57244). Discourse t/88931 (2025-11) is a fresh frontend
+  confirmation: a producer emitted nested `lifetime.start` for one alloca
+  (a pattern introduced by optimizing valid input); there is no reference
+  counting, the first `end` takes effect, and the verifier reports nothing.
+  The reporter could not "find strict definitions about `lifetime.start/end`
+  usage restrictions" — the requirement that passes can satisfy and the
+  verifier can enforce does not exist today.
+- Clang itself answers #28641 by *suppressing* the markers: a declaration
+  bypassed by `goto`/`switch` gets no `lifetime.start` at all (`PR28267`
+  comment in `CGDecl.cpp`), which costs the reuse. The same source variable
+  can still receive markers in an inlined copy where the bypass has been
+  resolved (verified: `reproducers/c/goto-over-scope.c`), so inlining changes
+  the marker structure of one variable.
 - Passes that cannot satisfy a rule must be *compatible* with the new model:
   JumpThreading, GVN, LICM, SROA, MemCpyOpt, ASan, SafeStack, coroutines —
   all currently either drop or rewrite markers (#149310/#150248 era fixes are
@@ -250,7 +262,13 @@ out of the static model but must not break
   means they may have the same address; the "static alloca" notion is
   incomplete because allocas can also appear in non-entry blocks free functions
   (#102823, t/36131: "Allocas not in the entry block are treated as dynamic
-  allocas and not stack slots").
+  allocas and not stack slots"). This is not a theoretical caveat: two
+  marker-free dynamic allocas separated by `stacksave`/`stackrestore` do have
+  the same address at run time while InstSimplify folds their comparison to
+  false (verified: `reproducers/ir/22-stackrestore-dynamic.ll`). Any "fold
+  only when there are no lifetime markers" rule must therefore also exclude
+  `stacksave`/`stackrestore` and non-entry allocas, while still losing the
+  measured 7zip-style fold.
 - #145801: mixed VLAs and `alloca` miscompile ("early pop of alloca memory").
 - `parallel_alloca` RFC (t/90106): the entry-block hoisting convention is
   already unsound for vectorized loops; "instructions don't have identity: they

@@ -122,6 +122,27 @@ frontend fix is delicate. A new representation should make this pattern
 expressible and cheap (the "many short-lived temporaries in one expression"
 case is the largest single source of stack bloat in C++).
 
+### 5.1.5 How markers map to slots today (the mechanism a replacement must replace)
+
+The following implementation facts are load-bearing for judging designs:
+
+- A slot with **no** lifetime markers is "always in scope" and is *never*
+  merged by StackColoring (L1); marker-free allocas therefore do not get the
+  reuse benefit at all (verified: `reproducers/ir/25`).
+- A slot with **exactly one** marker pair uses the first-use/last-use interval
+  (`stackcoloring-lifetime-start-on-first-use=true`), which is why #132085
+  (overlapping markers) can share a slot.
+- A slot with **more than one** marker pair is "degenerate": its live range is
+  taken from the markers, conservatively. Marker multiplicity is therefore a
+  semantic switch, and tmiasko's tag proposal (#45725) works only by flipping
+  it: inserted tag pairs make the slot degenerate and prevent merging; one
+  InstCombine run then deletes the empty tag pairs and the protection is gone
+  (verified: `reproducers/ir/24*`).
+- The **inliner** synthesizes marker pairs for inlined allocas that had none:
+  one start, but one end per exit path of the inlined body (verified:
+  `reproducers/ir/23`). Marker multiplicity is thus produced by normal
+  inlining, without user markers.
+
 ## 5.2 Address-identity folds (R6) — the optimizations that *need* distinctness
 
 ### 5.2.1 C++ self-assignment through `this`/`sret` (the measured regression)
@@ -180,7 +201,14 @@ justifiable ("we can always put `a` at an address different from `p`"), but
 "it is important that `a` then really does not actually live at address
 `p.addr()` -- if we can get contradictions that way, that would still be a
 bug". Needs I plus global consistency; the current implementation provides it
-by syntactic luck (single use, no loop) rather than by semantics.
+by syntactic luck (single use, no loop) rather than by semantics. The
+reproducer no longer folds (the loop is optimized away before the alloca fold
+applies, nikic in the issue, Sep 2026), but the syntactic proxy is still in
+`foldAllocaCmp` (verified: `reproducers/ir/08`). The malloc analogue of the
+same fold is gated off when the allocation escapes into another observer, and
+the fold keys off the `allockind` attribute rather than the libc name
+(verified: `reproducers/ir/20`; #54002's exact contradiction is therefore not
+constructible in this checkout).
 
 ### 5.2.4 Merging of `unnamed_addr` globals/functions
 
@@ -346,18 +374,31 @@ bugs. The minimum set:
 2. Merging storage of two allocations whose live regions overlap, including
    when the overlap exists only on an infeasible path that optimizations can
    delete (#169361) or when the backend shrinks the live ranges (#132085).
-3. Moving a memory *store* out of a live region (to dead storage) — currently
-   only LICM scalar promotion does it (#51838), and it corrupts other live
-   objects because they share the slot.
+3. Moving a memory *store* out of a live region (to dead storage) — nikic
+   names LICM store scalar promotion as the remaining case (#51838, #157852),
+   but no live reproducer could be built in this checkout: the original C
+   reproducer is independently invalid, and marker-bracketed loop bodies are
+   not promoted (see `03` C4). This remains a specification gap that a design
+   must close, not a demonstrated pass bug.
 4. Deleting marker pairs whose only effect was to keep two lifetimes
    overlapping (#131927).
 5. Hoisting loads that must be `poison` into real loads (GVN PRE, #194940,
-   #132952) — i.e. treating a dead load as a genuine read of the slot.
+   #132952) — i.e. treating a dead load as a genuine read of the slot. Fixed
+   in this checkout (MDA treats the markers as clobbers; verified:
+   `reproducers/ir/21`), but the fix is about a pass discipline, not about the
+   representation; a new design should not have to rely on every pass
+   remembering it.
 6. Assuming that pointer values remain usable for `icmp`/`ptrtoint` after
    storage death in a way that ignores reuse (Class A/B), *or*, conversely,
    assuming they may become arbitrary without an explicit zapping point (C6).
 7. Deciding address identity from observation sites ("if the program can
-   tell") without a bounded, verifiable criterion (C1).
+   tell") without a bounded, verifiable criterion (C1). The same failure shape
+   exists without lifetime markers at all: dynamic allocas plus
+   `stacksave`/`stackrestore` (verified: `reproducers/ir/22`).
+8. Synthesizing markers syntactically in a way that later canonicalization
+   deletes (the tag proposal vs. empty-pair removal, `reproducers/ir/24`), or
+   that changes a slot between the first-use and the degenerate-marker regime
+   (`reproducers/ir/23`).
 
 ## 5.10 Summary table
 

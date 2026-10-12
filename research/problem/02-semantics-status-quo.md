@@ -153,6 +153,13 @@ around.
 - All verifier-enforceable invariants of the current model are therefore of
   the weakest kind: all the meaningful properties are conventions that passes
   must independently preserve.
+- A first-hand frontend case is Discourse t/88931 (Nov 2025): a compiler
+  emitted *nested* `lifetime.start` calls for the same alloca (the pattern was
+  produced by optimization of valid input); the reply (jrtc27) is that there
+  is no reference counting — the first `end` takes effect, and the access
+  after the inner end is UB — while `LLVMVerifyModule` reports nothing. The
+  author had "not been able to find strict definitions about
+  `lifetime.start/end` usage restrictions".
 
 ## 2.3 What the passes assume (the actual semantics)
 
@@ -165,10 +172,16 @@ around.
   `stackrestore` intervenes, but keeps the assumption "for now", and even
   sketches (2013 text!) the solution that nikic later proposes: "a new kind of
   instruction kind specifically for static allocas".
+  The fold that consumes the predicate (`computePointerICmp`) additionally
+  requires known non-zero object sizes and constant offsets whose distance is
+  smaller than the object size: zero-sized allocas and offsets beyond the
+  object size do not fold (verified: `reproducers/ir/05`, `06`), while escape
+  and lifetimes are never consulted (`04-fold-escaped.ll`).
 - `foldAllocaCmp()` (InstCombine): if an alloca does not escape except through
   equality comparisons, each such comparison that uses the alloca in only one
   operand is folded to "not equal"; comparisons of two offsets of the alloca
-  are ignored. Folding *all* of them at once is the consistency strategy: the
+  are ignored; the gate is a `CaptureTracker`, so any non-`icmp` use disables
+  the fold (`reproducers/ir/08`). Folding *all* of them at once is the consistency strategy: the
   pass collects every equality comparison and rewrites them together ("we
   only fold when … keeping the act consistent", since f1f36517b7c6 in 2015;
   generalized to multiple comparisons by nikic in 2023, D144492).
@@ -268,19 +281,28 @@ Implementation facts that matter for semantics:
   if you accept an additional convention).
 - **LICM** scalar promotion of stores across `lifetime.end` is documented by
   nikic as the remaining transform violating the "stores are UB" rule
-  (#51838, #157852).
-- **GVN/PRE** hoists loads of allocas above `lifetime.start` (#194940,
-  #132952) — acknowledged bug after `#157852` changed the spec; the fix must
-  teach MemoryDependenceAnalysis that the markers are clobbers
+  (#51838, #157852). In this checkout a simple construction with markers
+  around the loop body is *not* promoted (the markers alias the alloca and
+  block LICM); the item is a specification gap rather than a reproduced
+  miscompile (see `03` C4).
+- **GVN/PRE** used to hoist loads of allocas above `lifetime.start`
+  (#194940, #132952) — acknowledged bug after `#157852` changed the spec;
+  fixed by teaching MemoryDependenceAnalysis that the markers are clobbers
   ("We shouldn't be ignoring PartialAlias/MayAlias lifetime intrinsics here",
-  nikic on #194940).
+  nikic on #194940). Verified not to hoist in this checkout
+  (`reproducers/ir/21`).
 - **SimplifyCFG** speculates loads out of `lifetime.end` regions (#141892).
-- **JumpThreading** can turn a lifetime operand into a PHI, which the verifier
-  then rejects after `#149310` (`#167733`); the proposed fix is to *drop* the
-  marker (`#160640` pattern).
-- **GVN** can replace a lifetime operand with a *different* alloca via an
-  `assume(x == y)` (`#151785`), which the verifier rejects; similar pass-order
-  bugs were fixed by dropping markers.
+- **JumpThreading** used to turn a lifetime operand into a PHI, which the
+  verifier rejects after `#149310` (`#167733`); such pass-order bugs were
+  fixed by *dropping* the marker (`#160640` pattern) — verified fixed in this
+  checkout, as is the GVN operand rewrite to a different alloca (`#151785`).
+  The pattern remains the general escape hatch: passes that cannot preserve
+  the operand shape simply delete the annotation.
+- **The inliner** adds marker pairs around inlined allocas that had no markers
+  of their own: one start but one end *per exit path* (verified:
+  `reproducers/ir/23`), i.e. marker multiplicity is normal, and a slot with
+  more than one pair becomes "degenerate"/conservative in StackColoring
+  (see 2.3.2).
 - **InstCombine** deletes empty `start`/`end` pairs for *captured* allocas,
   which changes observable behavior (#131927, and nikic's analysis linked
   there).
@@ -358,6 +380,7 @@ plus "live locals are distinct" yields.
 | Pointers invalidated after `lifetime.end` | only memory accesses; `icmp`/`ptrtoint` "return a valid result" | not checked | assumes comparisons after end are meaningful | L7 "all pointers invalidated, unless degenerate" | block id freed; access UB | yes (StorageDead) |
 | `icmp` compares address bits | yes (2025 wording) | n/a | yes, but folds based on identity | unrelated | yes with block-based nondeterminism | yes |
 | Loads from dead stack objects | poison (2025) | n/a | `isSafeToSpeculate` ignores lifetime | reuse is compatible | UB | UB (dead storage) |
+| Nested/repeated markers for one alloca | no nesting semantics (first `end` wins) | not checked | deletes empty pairs (#131927) | "degenerate" slots conservative | n/a | n/a |
 | Stores to dead stack objects | UB | n/a | LICM violates it | n/a | UB | UB |
 | Lifetime markers well-formed | not specified | not checked | deletes some, moves others | shrinks, ignores start | n/a | n/a |
 
