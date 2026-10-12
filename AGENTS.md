@@ -54,8 +54,20 @@ published website:
 
 ### Artifact locations
 
-- Research documents that are worth landing go in the `research/` directory at the repository root.
-- Temporary files that must be retained longer (downloads, crawled content, etc.) go in the `work/` directory at the repository root; `work/` is gitignored.
+- `research/` holds only durable, long-term deliverables: distilled findings,
+  specifications, and reference documents that stand on their own and stay
+  useful regardless of how they were produced.
+- Do not put incremental work records in `research/`: verification or audit
+  reports and logs, captured command output, scratch scripts, test harnesses
+  or reproducer suites, progress/session notes, or separate meta-documents
+  about the investigation. Material of that kind belongs in `work/`.
+- When new findings correct or extend an existing durable document, edit that
+  document in place and fold the result into its prose and tables; do not
+  append a new file, section, or appendix that records the verification
+  process.
+- Temporary files that must be retained longer (downloads, crawled content,
+  etc.) go in the `work/` directory at the repository root; `work/` is
+  gitignored.
 - One-off temporary files go in the default tmp directory (`/tmp/opencode`).
 
 ### GitHub API access
