@@ -56,11 +56,13 @@ the declared ranges, both of which are in the IR and verifier-checkable.
    `ptrtoint`/`ptrtoaddr` return them; integer arithmetic and byte copies see
    the same numbers, so all observation channels agree by construction.
 9. **Folds** may replace an equality comparison with `false` iff the two
-   operands are (a) same-object constant-offset arithmetic, (b) objects in
-   different (non-⊥) groups, (c) an object versus a `distinct` object, or (d) an
-   object versus another storage class (global, live heap allocation, dynamic
-   alloca, `byval`/`dereferenceable` argument storage). Everything else is left
-   to the machine.
+   operands are (a) the same value / same constant offset (pure SSA
+   arithmetic), (b) objects in different (non-⊥) groups, (c) an object versus a
+   `distinct` object, or (d) an object versus another storage class (global,
+   live heap allocation, dynamic alloca, `byval`/`dereferenceable` argument
+   storage). Different constant offsets within one object are also unequal, but
+   that fold is deferred to late passes because an independent object split
+   would invalidate it (2.6.4). Everything else is left to the machine.
 10. **`frame-commit`** is the only place where the partition is chosen. By
     default it materializes exactly the `MayCollide` pairs as different groups
     (free: the layout must separate them anyway) and merges the rest; it may
