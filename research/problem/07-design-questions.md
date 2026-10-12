@@ -1,10 +1,28 @@
-# 07 — Open Questions
+# 07 — Candidate-Model Design Questions
 
-These are the questions that remain unresolved after five-plus years of
-discussion. For each: the question, the positions taken (with sources), and
-what the current status is. They are ordered so that dependencies come first.
-They are *semantic* questions — not design choices — in the sense that any
-acceptable design must answer them.
+Every candidate model for the new representation must take a position on the
+questions below; together they form the comparison grid. They are not pending
+decisions: uniform, cross-model constraints and decisions live in
+`04-constraints-and-requirements.md` and `AGENTS.md`, and candidates are
+judged by how they answer these questions within those bounds.
+
+Cross-model decisions taken so far (candidates must be consistent with them):
+
+- **Scope**: only alloca/lifetime-specific problems. Anything that applies
+  equally to heap allocations (general pointer/provenance rules, `ptrtoint`/
+  `inttoptr`, non-integral pointers) follows the shared model and is out of
+  scope. Once allocated, a stack object is indistinguishable from a heap
+  object (`04` C14).
+- **Identity and liveness**: each live range is a fresh SSA value with fresh
+  provenance; there is no alloca with several live ranges (`04` C15).
+- **No zapping**: the end of a live range invalidates access only; address
+  computation on the dead value stays defined (`04` C6).
+- **Dynamic allocas**: non-entry allocas, VLAs and `stacksave`/`stackrestore`
+  keep their current semantics; the new model must not contradict them
+  (`04` C8).
+- **Coroutines required, `setjmp` conservative** (`04` C9).
+- **New allocation constructs** (`structured.alloca`, `parallel_alloca`, MLIR
+  `alloca_scope`) must coexist under defined interaction rules (`04` C12).
 
 ## Q1. What is the identity of a stack allocation?
 
@@ -75,7 +93,7 @@ The positions:
   and the **`unnamed_addr`** one-way merging rule is the only working analogue
   of "may or may not be equal, but consistently".
 
-Unresolved sub-questions: Are addresses adjacent in some order? (Needed for
+Sub-questions: Are addresses adjacent in some order? (Needed for
 `getelementptr` arithmetic comparisons and for the C11 one-past-the-end rule
 that #13879/#52570 show is observable.) May the same object have different
 addresses at different times (StorageRefresh)? Under the project premise
@@ -115,7 +133,7 @@ address (coroutines).
   would make previously-definitely-unequal addresses potentially equal). This
   directly forbids the default StackColoring behavior in #132085.
 
-Unresolved: is the live set a dynamic property per program point (a "region
+Sub-questions: is the live set a dynamic property per program point (a "region
 analysis") or a static property of markers? Can the optimizer choose the live
 set freely subject to interference constraints? Must the choice be committed
 once made (cf. Q5)?
@@ -166,7 +184,7 @@ non-deterministic" (frontend semantics) and "LLVM may pick different outcomes
 for two syntactic occurrences of the same operation" (optimizer behavior)?
 The current model allows the latter, which no participant defends.
 
-## Q6. Is "pointer zapping" acceptable, and in what form?
+## Q6. Pointer zapping (decided: absent)
 
 - Pro (C/C++ model, jyknight): deallocation invalidates pointers; enables
   coalescing with escaped addresses and arbitrary comparison results.
@@ -194,18 +212,17 @@ The current model allows the latter, which no participant defends.
   proposed answer: invalidate provenance per live region (fresh tag), which
   breaks SSA for hoisted GEPs unless the renewal is explicit in the IR.
 
-Open: if the answer is "zapping is required for stack reuse of escaped
-allocas", the representation must say *when* the zap happens and how address
-computations survive it; if the answer is "no zapping", then the frontend
-cannot express "this escaped address may change" (needed for C's two-scope
-example, Rust's StorageRefresh, and C++ temporaries whose lifetime ends).
+Consequence of "no zapping": the frontend cannot express "this escaped
+address may change" as an address-level fact; such cases (C's two-scope
+example, Rust's StorageRefresh, C++ temporaries whose lifetime ends) must be
+handled by the range/value model instead.
 
 The project treats the per-instruction pointer/provenance rules as settled
-(implemented in `llubi`, `02` §2.5); what is open here is their closure over
-alloca live ranges — invalidation at the end of a range, introduction of a
-new range's value, and behavior under address reuse. That closure is part of
-the model to be designed; `llubi`'s inability to judge such programs is a
-downstream TODO (`#230810`), not a blocker.
+(implemented in `llubi`, `02` §2.5); what the model must specify is their
+closure over alloca live ranges — invalidation at the end of a range,
+introduction of a new range's value, and behavior under address reuse.
+`llubi`'s inability to judge such programs is a downstream TODO (`#230810`),
+not a blocker.
 
 **Decided (project): no address-level zapping.** The end of a live range
 invalidates access only; address computation on the dead value stays defined
@@ -265,7 +282,7 @@ pads, `cleanupret`, `resume`; how do `returns_twice` call sites interact
 (#196468/#196542); does the static frame model still hold with
 `__CxxFrameHandler`-style cleanup? No participant has produced a design.
 
-## Q11. Should the model cover non-alloca memory?
+## Q11. Non-alloca memory (decided: out of scope)
 
 - jdoerfert/Enzyme wanted lifetime on `malloc` (dropped in #149310; Enzyme
   vendored its own `llvm.enzyme.lifetime_start/end`).
@@ -280,6 +297,9 @@ pads, `cleanupret`, `resume`; how do `returns_twice` call sites interact
   overlap with, so the two designs will have to agree.
 - `structured.alloca` (#186811) allows lifetime intrinsics; `parallel_alloca`
   deliberately does not.
+
+**Project decision: out of scope.** Non-alloca memory follows the shared
+(heap) model; only the alloca/lifetime side is designed here.
 
 ## Q12. Does the "stack frame" property need to become semantic?
 
@@ -300,12 +320,18 @@ The 2025–2026 framework distinguishes address capture from provenance escape
 capture; lifetime is (partly) provenance; the alloca identity problem spans
 both. The split is not yet stable even in the middle end: SCEV used to parse
 `ptrtoint` as `ptrtoaddr`, silently dropping provenance on re-expansion
-(Discourse t/91675, fixed by removing the shortcut). Open: which operations are allowed to observe identity
-(`ptrtoint`? `ptrtoaddr`? `icmp`? `memcmp` of bytes?), and can an alloca
-identity be defined purely in terms of address bits once `ptrtoaddr` and
-`captures(address)` exist? The current answer — `icmp` compares `ptrtoaddr`
-values — makes identity an address property, which is exactly what conflicts
-with reuse.
+(Discourse t/91675, fixed by removing the shortcut). The contested point:
+which operations
+are allowed to observe identity (`ptrtoint`? `ptrtoaddr`? `icmp`? `memcmp`
+of bytes?), and can an alloca identity be defined purely in terms of address
+bits once `ptrtoaddr` and `captures(address)` exist? The current answer —
+`icmp` compares `ptrtoaddr` values — makes identity an address property,
+which is exactly what conflicts with reuse.
+
+**Project decision:** the instruction-level address/provenance split (what
+`ptrtoint`/`ptrtoaddr`/`icmp` capture, how `inttoptr` resolves) follows the
+shared model and is out of scope; the alloca-specific closure (one value per
+live range, invalidation, reuse) is `04` C15.
 
 ## Q14. What about the interactions with memory tagging and fat pointers?
 
@@ -319,3 +345,6 @@ with reuse.
 - Non-integral pointer address spaces forbid `ptrtoint`; the address-identity
   model must not assume integers (the 2013 InstSimplify comment already notes
   the "which way does the stack grow" problem).
+
+**Project decision: out of scope.** These are shared with heap; candidates
+only need to stay orthogonal to non-address bits and tagging.

@@ -79,7 +79,7 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
 | `04-constraints-and-requirements.md` | The requirement list distilled from the issue discussion, with sources; includes frontend/ABI constraints. |
 | `05-optimizations-to-preserve.md` | Catalogue of optimizations that depend on the current model, with code examples; what breaks if each is removed. |
 | `06-history-and-proposals.md` | Timeline 2009→2026 of the design space, including rejected proposals and the reasons they were rejected. |
-| `07-open-questions.md` | Unresolved semantic questions and the explicit positions of the participants. |
+| `07-design-questions.md` | Questions every candidate model must answer (comparison grid), with the cross-model decisions already taken. |
 | `08-sources.md` | Index of every issue/PR/discussion read for this dossier, with one-line relevance notes and the coverage method/limits. |
 
 ## How this research was done

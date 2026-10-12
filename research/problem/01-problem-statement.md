@@ -325,7 +325,7 @@ because it is the strongest evidence that the problem is genuinely hard.
 ## 1.5 The questions a solution must answer
 
 These are the questions this dossier is meant to make precise. Each is
-elaborated with sources in `07-open-questions.md`.
+elaborated with sources in `07-design-questions.md`.
 
 1. **Identity**: When are two allocation instances the same/different? Is
    identity a property of the `alloca` instruction, of a dynamic activation, or
