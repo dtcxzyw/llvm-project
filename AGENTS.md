@@ -15,6 +15,8 @@ Constraints:
 - Exception handling (landing pads) needs a defined interaction.
 - Hard budget: no sacrificing optimization results, compile time, or compatibility (existing IR, frontends, and backends; existing IR needs an upgrade path).
 - Semantic authority: the model must be defined as an operational semantics (a stepwise abstract machine); this is the primary acceptance criterion. `llubi` (the in-tree interpreter) is the implementation target: it already implements the settled instruction-level pointer/provenance rules, and extending it to implement the new model, including judging stack lifetimes and address reuse, is a downstream TODO (#230810), not a prerequisite for the design. Miri and Alive2 are not authoritative references.
+- Scope: only alloca/lifetime-specific problems are in scope. Anything that applies equally to heap allocations (general pointer/provenance rules, `ptrtoint`/`inttoptr`, non-integral pointers, etc.) is out of scope and follows the shared model. Once a stack object is allocated, it is indistinguishable from a heap object.
+- Live ranges are values: each live range of a local is introduced as a fresh SSA value with fresh provenance; there is no `alloca` that carries several live ranges. Storage may be reused after a range ends, but identity, provenance, and validity belong to the value/range.
 
 ## Project Constraints
 
