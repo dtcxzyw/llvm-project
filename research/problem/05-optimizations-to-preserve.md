@@ -339,8 +339,10 @@ lifetime ranges of the same alloca (otherwise leaked pointers could change
 value); Hans Wennborg's formulation: "An object may be omitted from the coro
 frame if all coro suspend points occur outside the object's lifetime". This
 is a *semantics* need: the representation must determine "live across a
-suspend point" and "address stable across ranges" precisely. (Current LangRef:
-the address does not change on second start; Miri: it may.)
+suspend point" precisely, and a live range that spans a suspend point must
+keep its value and address. (Under the project premise there is one fresh
+value per live range, so the current question of address stability across
+ranges of one alloca does not arise.)
 
 ## 5.7 Alias analysis and escape analysis
 

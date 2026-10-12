@@ -233,6 +233,10 @@ across markers remains legal (see also efriedma in t/78451: "lifetime.start/end
 don't block hoisting of references to the address, only accesses to the
 underlying memory").
 
+**Decided (project): absent.** The end of a live range invalidates access
+only; address computation on the value stays defined under the shared rules,
+and no opt-in zapping mechanism is required.
+
 ### C7. The verifier must be able to enforce the well-formedness, and passes
 must be able to satisfy it
 
@@ -282,6 +286,10 @@ out of the static model but must not break
   can be cloned/merged/etc." (efriedma) — any identity attached to an alloca
   instruction must survive cloning.
 
+**Decided (project): not part of the new model.** Dynamic allocas (non-entry
+allocas, VLAs, `stacksave`/`stackrestore`) keep their current semantics; the
+new model must not contradict them (compatibility only).
+
 ### C9. EH, coroutines, and unwinding
 
 - EH: `lifetime.end` placement relative to `invoke`/landing pads; "in the worst
@@ -300,6 +308,10 @@ out of the static model but must not break
   disagrees).
 - `setjmp`/`longjmp`: `returns_twice` call sites force conservative treatment
   (#196468, #196542).
+
+**Decided (project): coroutine interaction is required** — a live range that
+spans a suspend point keeps its value and address; `setjmp`/`returns_twice`
+may be handled conservatively.
 
 ### C10. Sanitizers
 
@@ -394,6 +406,10 @@ out of the static model but must not break
   so the new representation has to interact with a *second* allocation
   instruction that has opaque physical layout.
 
+**Decided (project):** `structured.alloca`, `parallel_alloca` and MLIR
+`alloca_scope` must coexist with the new model under defined interaction
+rules (the upgrade path is a hard budget item).
+
 ### C13. No new compile-time or optimization regressions
 
 - Measured evidence for the optimizer side: nikic's llvm-test-suite
@@ -418,46 +434,41 @@ out of the static model but must not break
 - Ralf Jung: "my personal view of the stack is that it's just an optimization:
   Really, we could allocate every local variable on the heap individually …
   doing this with a stack discipline is just a lot more efficient."
-- The 2026 Allocator Provenance Model (t/91106) makes address identity an
-  explicit `allockind` property for heap; if the stack model invents a
-  different rule, the two must at least be describable in the same framework.
+- **Decided (project): fully aligned.** After allocation, a stack object is
+  indistinguishable from a heap object (same provenance, access, capture and
+  comparison rules); only the allocation mechanism — static frame, reuse
+  between dead ranges — is alloca-specific. The 2026 Allocator Provenance
+  Model (t/91106) makes address identity an explicit `allockind` property for
+  heap, and the stack side must fit that framework rather than inventing a
+  different rule.
 - Practical consequences: heap-to-stack transformations (Attributor) and
   stack-to-heap transformations (alloca lowering on platforms without a
   stack, Sanjoy Das t/52381) must remain legal, and the "escaping" rules for
   both must match.
 
-### C15. Provenance over an alloca's live ranges
+### C15. Provenance over a local's live ranges
 
-The instruction-level pointer/provenance rules are settled and implemented in
-`llubi` (`02` §2.5): `ptrtoint` captures and exposes provenance; `ptrtoaddr`
-and `icmp` capture only the address; `getelementptr`/`bitcast`/`select`/`phi`
-propagate provenance without exposing it; `inttoptr` resolves a wildcard
-provenance against the exposed set, and no match is UB. What the model must
-add on top of that, for `alloca` + `llvm.lifetime.start/end` only:
+The pointer/provenance rules shared with heap (capture rules, `ptrtoint` /
+`inttoptr`, `icmp` addressing) are out of scope here; they follow the shared
+model. The alloca-specific requirements are:
 
-- **Per-live-range identity**: each `lifetime.start`..`lifetime.end` period of
-  an alloca is a distinct object, even when storage reuse gives it the same
-  address as another period or another object; provenance must distinguish
-  them.
-- **Invalidation at `lifetime.end`** (and at function return): the live
-  range's provenance stops granting access; pointers remain usable for
-  address computation (`gep`/`ptrtoint`/`ptrtoaddr`/`icmp` return valid
-  results), while loads return poison and stores are UB.
-- **Fresh provenance at `lifetime.start`**: starting a dead object begins a
-  new live range with new provenance; repeated or nested starts (t/88931)
-  must have a defined effect; renewal must be expressible without changing
-  pointer values in place (SSA), so that address computations may be hoisted
-  across the boundary.
-- **Exposure is bound to the live range**: an address exposed via `ptrtoint`
-  must not be usable through `inttoptr` to access the object after
-  `lifetime.end`, nor to access a later live range that happens to reuse the
-  address.
-- **Reuse never unifies identity**: storage reuse is a permission for
-  non-overlapping live ranges; it never merges two live ranges into one
-  object.
-- **`icmp` stays provenance-free**: provenance must never justify an
+- **One live range per value**: each live range of a local is introduced as a
+  fresh SSA value with fresh provenance; the representation has no `alloca`
+  that carries several live ranges. Storage reuse between dead ranges does
+  not merge identity.
+- **Validity ends with the range**: a range's value stops granting access at
+  its end; address computation on it (`gep`/`ptrtoint`/`ptrtoaddr`/`icmp`)
+  stays defined, loads return poison, stores are UB. There is no address-level
+  zapping (C6).
+- **A new range is a new value**: opening a live range yields a new value and
+  must not require rewriting existing pointer values in place (SSA), so that
+  address computations may be hoisted across boundaries.
+- **Exposure is bound to the range**: an address exposed via `ptrtoint` is not
+  usable through `inttoptr` to access the object after the range ends, nor to
+  access a later range that reuses the address.
+- **`icmp` stays provenance-free**: provenance never justifies an
   `icmp`/`ptrtoint` fold; equality and its consistency regime are the
-  address-level requirements (R3, R6), separate from provenance.
+  address-level requirements (R3, R6).
 
 `llubi` does not implement this live-range closure yet (#230810); that is a
 downstream TODO tracked by R10, not a prerequisite for defining the rules.

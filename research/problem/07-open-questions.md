@@ -40,6 +40,10 @@ Fundamental tension: identity must be a stepwise/syntactic property (C1) but
 must also survive cloning/merging and match the language-level notion of
 "object".
 
+Project premise: identity is per live range, and each live range is a fresh
+SSA value with fresh provenance; the remaining design work is how the value is
+introduced and how frontends map their scopes onto ranges.
+
 ## Q2. When must two allocations have distinct addresses, and when may they
 share?
 
@@ -74,8 +78,10 @@ The positions:
 Unresolved sub-questions: Are addresses adjacent in some order? (Needed for
 `getelementptr` arithmetic comparisons and for the C11 one-past-the-end rule
 that #13879/#52570 show is observable.) May the same object have different
-addresses at different times (StorageRefresh / Miri)? Is address stability
-required for the same alloca across live periods (coroutines assume yes)?
+addresses at different times (StorageRefresh)? Under the project premise
+there is one fresh value per live range, so this concerns distinct values
+rather than one object; a live range that spans a suspend point must keep its
+address (coroutines).
 
 ## Q3. What exactly is "live" / "in lifetime", and who may change it?
 
@@ -196,10 +202,14 @@ example, Rust's StorageRefresh, and C++ temporaries whose lifetime ends).
 
 The project treats the per-instruction pointer/provenance rules as settled
 (implemented in `llubi`, `02` §2.5); what is open here is their closure over
-alloca live ranges — invalidation at `lifetime.end`, renewal at
-`lifetime.start`, and behavior under address reuse. That closure is part of
+alloca live ranges — invalidation at the end of a range, introduction of a
+new range's value, and behavior under address reuse. That closure is part of
 the model to be designed; `llubi`'s inability to judge such programs is a
 downstream TODO (`#230810`), not a blocker.
+
+**Decided (project): no address-level zapping.** The end of a live range
+invalidates access only; address computation on the dead value stays defined
+under the shared rules, and no opt-in zap mechanism is required.
 
 ## Q7. How can the frontend say "these allocations must not be coalesced"?
 
