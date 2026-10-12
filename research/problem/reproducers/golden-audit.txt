@@ -1,0 +1,39 @@
+# Recorded audit: 2026-10-12T04:29:20Z on 80d83b9b810f
+
+== LangRef ==
+PASS: alloca zero-size exception
+PASS: LangRef has no distinct-alloca-addresses guarantee
+PASS: lifetime.start does not change the address
+PASS: icmp compares address bits
+PASS: ptrtoaddr exists
+PASS: dead load of stack object returns poison
+PASS: icmp/ptrtoint on dead object return a valid result
+PASS: captures attribute exists
+== Intrinsics / verifier ==
+PASS: lifetime intrinsics have no size argument
+PASS: verifier accepts only alloca/poison
+== InstSimplify (the fold) ==
+PASS: the 'different addresses for now' comment
+PASS: fold requires offset-within-size
+PASS: malloc fold FIXME references PR54002
+PASS: haveNonOverlappingStorage considers byval args
+== InstCombine (foldAllocaCmp) ==
+PASS: folding must be consistent
+PASS: only single-operand icmps are folded
+PASS: capture tracker gates the fold
+== StackColoring ==
+PASS: first-use default is true
+PASS: L1-L7 semantics comment
+PASS: returns_twice is treated conservatively
+PASS: escaped-allocas protection is a hidden option
+PASS: early-machinelicm cannot move markers
+== Marker consumers ==
+PASS: DSE treats lifetime.end as a terminator
+PASS: MemCpyOpt knows about lifetime.start
+PASS: PromoteMemToReg inserts store undef
+PASS: CoroFrame keys off lifetime.start
+PASS: MDA handles lifetime intrinsics
+== Frontend ==
+PASS: clang suppresses markers for goto-bypassed variables
+
+== audit summary: 28 checked, 0 mismatched ==
