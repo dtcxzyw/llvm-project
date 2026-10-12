@@ -131,8 +131,8 @@ Stack-size consequences:
 
 `frame.range(%o, off, size)` opens a live range over a sub-extent; several such
 ranges of one object may be live simultaneously iff their byte extents are
-disjoint (the intra-object analogue of M1, verified by the same machinery). This
-is how SROA expresses "one alloca, pieces with separate lifetimes" without
+disjoint (the intra-object analogue of M1, verifier rule V4 clause 2). This is
+how SROA expresses "one alloca, pieces with separate lifetimes" without
 changing object identity: the pieces share the object's base and offset, so all
 address facts stay exactly as before.
 

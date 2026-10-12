@@ -49,21 +49,32 @@ obligation is safe.
 *Cost*: O(1) per instruction (def-use inspection, no walking of the object's
 uses).
 
-### V4 — no range re-entry
+### V4 — one live range per byte of an object
 
-For every range site `r`: in the CFG obtained by removing the blocks that
-execute an `end` of `r`, no block that executes `opener(r)` may be reachable
-from itself. Equivalently: a second activation of the site cannot begin while a
-previous one is live.
+Two clauses, checked with the same machinery:
 
-*Detection*: one reachability query per site (`O(V+E)` each; sites are few and
-the walk is cut at ends, so effectively linear). *Repair if violated*: drop the
-`end`s (widening) or hoist the range; both are always available, so the rule is
-producible (`04` C7).
+1. **No re-entry of a site.** For every range site `r`: in the CFG obtained by
+   removing the blocks that execute an `end` of `r`, no block that executes
+   `opener(r)` may be reachable from itself. Equivalently: a second activation
+   of the site cannot begin while a previous one is live.
+2. **No overlapping live ranges of one object.** For every pair of distinct
+   sites `r1 ≠ r2` of the same object whose extents overlap (two whole-object
+   ranges always do), the sites must be sequenced: no execution may reach
+   `opener(r2)` while `r1` is live, and symmetrically. Byte-disjoint sub-extent
+   ranges of one object may be simultaneously live.
 
-**Not a rule**: nested ranges of *different* sites, loops, `goto` into a scope,
-missing `end`s, `end`s on paths that never opened — all accepted (the semantics
-is total over them). Only *same-site* re-entry is rejected.
+*Detection*: (1) one reachability query per site; (2) one 4-state product
+reachability per byte-overlapping pair of sites of one object — exactly the
+`MayCollide` check restricted to one object. Both are `O(V+E)` per query, cut at
+ends, and effectively linear (an object has few ranges). *Repair if violated*:
+drop the offending `end`s (widening) for clause 1; split the object's ranges
+into byte-disjoint sub-extents, or fall back to one whole-object range, for
+clause 2. Both are always available, so the rule is producible (`04` C7).
+
+**Not a rule**: nested ranges of *different objects*, loops, `goto` into a
+scope, missing `end`s, `end`s on paths that never opened — all accepted (the
+semantics is total over them). Only same-site re-entry and byte-overlapping
+simultaneous ranges of one object are rejected.
 
 ### V5 — objects, groups and ranges are well-scoped
 
@@ -99,7 +110,7 @@ a comparison, not an analysis. `MayCollide` may use the cheap over-approximation
 | --- | --- |
 | malformed group/range operand (V1/V3) | verifier error |
 | grouped/dynamic or `distinct` on zero-size object (V2) | verifier error |
-| same-site range re-entry (V4) | verifier error |
+| same-site range re-entry, or byte-overlapping simultaneous ranges of one object (V4) | verifier error |
 | access through a dead/stale range | dynamic poison/UB (deliberately not a verifier error: this keeps load speculation, code motion and the `#157852` poison rule legal) |
 | store outside every live range | dynamic UB |
 | co-locating a `MayCollide` pair | layout bug, caught by V6's certificate; never representable in IR text |

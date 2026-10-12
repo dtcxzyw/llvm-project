@@ -138,8 +138,10 @@ function execution; dynamic allocas are R-DYNALLOCA below.)
 
 `%r = call ptr @llvm.frame.range(ptr %o [, i64 off, i64 size])`:
 
-1. If `λ(site) ≠ ⊥` → **UB** (range re-entered while live; V4 rejects this
-   statically in well-formed IR).
+1. If `λ(site) ≠ ⊥`, or if another range of the same object is live with a
+   byte-overlapping extent → **UB** (V4 rejects both cases statically in
+   well-formed IR: clause 1 is a site re-entry, clause 2 is the intra-object
+   analogue of M1).
 2. Pick a fresh instance token `ι`; set `λ(site) := ι`.
 3. Reset `μ` on `[Π(o).lo+off, Π(o).lo+off+size)` to `undef` (a fresh live range
    has uninitialized contents; this is the kill point for DSE).
