@@ -64,6 +64,17 @@ Rules of thumb:
   is never added by a folding transform. The default commit uses **different
   groups**, not `distinct`, for every fold it enables (see `02` §2.7.1).
 
+**Why accesses need a range value.** The object pointer exists for the whole
+activation, so it cannot express "this pointer belongs to *this* live period
+only". If it granted access whenever any range of the object is live, a pointer
+from an old period would silently reach the new period's bytes, `ptrtoint`
+exposures could not be bound to a period, and use-after-scope/`StorageDead`
+semantics would not be derivable (the model and the sanitizer instrumentation
+would disagree). Making the range value the access handle is what gives each
+period its own freshness and invalidation point. The whole-object case is fully
+supported: an object with no explicit ranges *is* its own whole-function range,
+and `frame.range(%obj)` with no sub-extent covers the entire object.
+
 ## 1.3 What the model guarantees
 
 Let `o1`, `o2` be two objects of one activation, and `p1`, `p2` pointers derived
