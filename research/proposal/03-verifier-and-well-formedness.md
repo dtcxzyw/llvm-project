@@ -236,6 +236,34 @@ never be silently accepted, which is the difference from today's movable
 markers. No address fact (group, `distinct`, fold) is affected by any of these
 repairs.
 
+### 3.3.8 Pointer motion and substitution
+
+`frame.range`/`frame.end` do not restrict the motion of *address computations*;
+they restrict *accesses*. The rules for passes:
+
+- **`getelementptr` of the object value** is pure address arithmetic and may be
+  hoisted, sunk, CSE'd, duplicated and dead-code eliminated freely across
+  openers, ends and calls. It carries the object's (address-only) provenance.
+- **`getelementptr` of a range value** carries the range's token. It cannot
+  move above its operand (SSA dominance); it may move within the live range and
+  may move past the range's `end` — the address value stays defined, but any
+  access through it is then poison/UB. It must not be CSE'd with the result of a
+  *different* range value (different instances have different tokens, exactly
+  like two `malloc` results), while CSE within one range value is ordinary.
+- **Accesses**: a load may be hoisted above an opener or an `end` (it becomes
+  poison in the dead region); a store may not leave a live range (UB) and must
+  query liveness. `frame.range`/`frame.end` are clobbers of the extent for
+  GVN/MDA (state ops).
+- **Substitution**: replacing a range-derived pointer that feeds an access with
+  an object-derived pointer is never allowed (it turns defined accesses into
+  poison/UB). The reverse substitution (object-derived → live range value) is a
+  refinement, but no pass has a reason to perform it.
+
+This is the answer to the `#230810` objection that "moving a GEP across
+lifetime markers violates SSA": in AGS address computation lives on the object
+value and is fully movable; only *access validity* requires a live range value,
+so no address has to be re-derived when a range opens or closes.
+
 ## 3.4 Producibility
 
 Every rule has a total fallback, so producers can always satisfy the verifier:
