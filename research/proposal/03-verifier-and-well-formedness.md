@@ -63,13 +63,25 @@ Two clauses, checked with the same machinery:
    `opener(r2)` while `r1` is live, and symmetrically. Byte-disjoint sub-extent
    ranges of one object may be simultaneously live.
 
-*Detection*: (1) one reachability query per site; (2) one 4-state product
-reachability per byte-overlapping pair of sites of one object — exactly the
-`MayCollide` check restricted to one object. Both are `O(V+E)` per query, cut at
-ends, and effectively linear (an object has few ranges). *Repair if violated*:
-drop the offending `end`s (widening) for clause 1; split the object's ranges
-into byte-disjoint sub-extents, or fall back to one whole-object range, for
-clause 2. Both are always available, so the rule is producible (`04` C7).
+*Detection*: the property is **exact reachability**, which makes the check
+syntactic and cheap; no alias analysis, dominance or approximation is involved.
+For one object `o`, run a single forward **may-live bit-vector dataflow** over
+the CFG (including `invoke` unwind edges), one bit per range site of `o`,
+instruction by instruction: `opener(r)` sets bit `r`, `end(r)` clears it, the
+join is union, and the block-exit state propagates to successors. The fixed
+point marks bit `r` at a point iff some path reaches that point from
+`opener(r)` without executing an `end` of `r` — exactly "the instance may be
+live here". At every `opener(r)`, the pre-state must not contain any site whose
+extent byte-overlaps `r`; clause 1 is the special case `r` itself. That is the
+whole check. Cost: `O((I+E)·k_o/64)` per object (`k_o` = its number of range
+sites, 1–3 in practice). The same question asked pairwise across *different*
+objects is `MayCollide`; its per-pair form is a 4-state product reachability
+from `opener(r1)` to `opener(r2)` avoiding the ends of `r1` (and symmetrically),
+and the cheap sound form is the same may-live union intersected at blocks.
+*Repair if violated*: drop the offending `end`s (widening) for clause 1; split
+the object's ranges into byte-disjoint sub-extents, or fall back to one
+whole-object range, for clause 2. Both are always available, so the rule is
+producible (`04` C7).
 
 **Not a rule**: nested ranges of *different objects*, loops, `goto` into a
 scope, missing `end`s, `end`s on paths that never opened — all accepted (the
