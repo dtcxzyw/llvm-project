@@ -81,7 +81,7 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
 | `06-history-and-proposals.md` | Timeline 2009→2026 of the design space, including rejected proposals and the reasons they were rejected. |
 | `07-open-questions.md` | Unresolved semantic questions and the explicit positions of the participants. |
 | `08-sources.md` | Index of every issue/PR/discussion read for this dossier, with one-line relevance notes and the coverage method/limits. |
-| `09-verification.md` | How the dossier was verified: quote/code audits, the 36-case reproducer suite, citation-graph traversal, adversarial review, and residual uncertainty. |
+| `09-verification.md` | How the dossier was verified: quote/code audits, the 38-case reproducer suite, citation-graph traversal, adversarial review, and residual uncertainty. |
 | `reproducers/` | Executable verification: `run.sh` (38 behavioural cases), `audit.sh` (28 source claims), recorded golden outputs. |
 
 ## How this research was done

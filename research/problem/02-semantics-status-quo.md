@@ -1,7 +1,7 @@
 # 02 — Semantics: Status Quo (as of October 2026)
 
 This document records what LLVM *actually says* and *actually does* today. All
-file/line references are to this checkout (LLVM main, October 2026). Where a
+file/line references are to this checkout (LLVM 24.0.0git main, October 2026). Where a
 behavior was recently changed, the PR and date are given, because the churn is
 itself evidence that the semantics are unresolved.
 
@@ -381,7 +381,7 @@ plus "live locals are distinct" yields.
 | `icmp` compares address bits | yes (2025 wording) | n/a | yes, but folds based on identity | unrelated | yes with block-based nondeterminism | yes |
 | Loads from dead stack objects | poison (2025) | n/a | `isSafeToSpeculate` ignores lifetime | reuse is compatible | UB | UB (dead storage) |
 | Nested/repeated markers for one alloca | no nesting semantics (first `end` wins) | not checked | deletes empty pairs (#131927) | "degenerate" slots conservative | n/a | n/a |
-| Stores to dead stack objects | UB | n/a | LICM violates it | n/a | UB | UB |
+| Stores to dead stack objects | UB | n/a | LICM store promotion may violate it (no live reproducer; spec gap) | n/a | UB | UB |
 | Lifetime markers well-formed | not specified | not checked | deletes some, moves others | shrinks, ignores start | n/a | n/a |
 
 The table is the concise statement of why the problem is considered
