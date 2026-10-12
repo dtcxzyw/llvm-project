@@ -2,210 +2,150 @@
 
 ## 8.1 Objections and rebuttals
 
-**1. "This is just D2/D4/D5 in disguise; nothing is genuinely new."**
-The individual ingredients are old; the combination is not: (a) a *group
-partition* is the only committed address fact, and it is one-way (folds read,
-never write); (b) *live ranges are access values*, so freshness is SSA-level;
-(c) *reuse is the layout* over an exact relation, with no shrinking. The
-decisive property, which no prior proposal has, is that **no optimization
-creates or consumes an address fact**: every fold is a pure read of the
-partition, and the partition is monotone. This is what makes `#131927` and
-`#169361` structurally impossible rather than pass-discipline-dependent.
+**1. "Folds still create state; that is the tag proposal (P4) over again."**
+Yes — deliberately, and per pair. The dossier's P4 problems were about a
+*global* tag: inlining multiplicity, coarse over-separation, tags lost with
+marker pairs, "the fold is not a pure simplification". ESC's constraint is
+per pair, clones with its operands, is never removed by simplification, is
+position-irrelevant, and is written exactly when the fold happens. The previous
+design avoided fold-created state by building a commit pass, a partition, a
+fold-relevance gate and a colouring policy; from the frontend's point of view
+that machinery serves no language rule. One explicit instruction per folded
+comparison is the smaller commitment.
 
-**2. "A fold that reads a committed partition is fine, but who commits?"**
-`frame-commit`, an idempotent early pass whose default policy is "materialize
-the **fold-relevant** conflicts (a pair that `MayCollide` and that a live
-comparison compares) in different groups; leave a conflicting pair that no
-comparison uses uncommitted (M1 protects it while the overlap lasts, and the
-storage comes back once the overlap is gone); never merge two existing groups;
-split groups or colour new objects when needed". Frontends may pre-assign
-groups. If the commit never runs, the model is still sound (no alloca-alloca
-folds, maximal freedom, layout separates M1 pairs). So the commit is a pure
-optimization pass and its absence degrades quality, never soundness.
+**2. "Folds that need a constraint are not pure simplifications."**
+They are refinements: adding a constraint removes placements, and the constant
+is true under all remaining ones. Read-only analyses do not do them; mutating
+folds do, and that is honest: the fold *is* a layout commitment.
 
-**3. "Committing early fossilizes reuse."**
-The partition is computed with the exact `MayCollide` (not intervals, not first
-use) and is *refinable*: new objects get groups later, and a group may be split.
-The only thing that cannot happen is re-merging a split, and a split happens
-only when a new separation is required (a new `MayCollide`, or a frontend/opt-in
-separation), in which case re-merging would be unsound anyway. The measured
-`foo` example is equal (8192 vs today's 8200), and the `#143800` prototype's
-numbers are the bar.
+**3. "Residual waste: a constraint whose folded value later dies."**
+At most one unreclaimed slot per such fold. It is the price of never having to
+maintain a partition; reclaiming it needs a "no surviving observation" proof
+(open problem 1). Compare the alternatives: not folding (loses the measured
+`7zip` optimization), or a commit pass with its own policies and failure modes.
 
-**4. "Requiring accesses to use range values is a huge pass sweep."**
-Three mitigations: (a) an object with no ranges keeps its own value as the
-access handle, so marker-free/legacy IR needs *no* rewriting; (b) the upgrade
-rewrites uses once, with a conservative fallback; (c) the rules are provenance
-rules, not syntactic ones: a range-derived pointer that travels through memory
-or a call keeps its provenance, so passes that move pointers around (GVN,
-LSR, loop transforms) do not need to be taught anything new — only passes that
-*synthesize* accesses from object values (rare; SROA/mem2reg delete accesses)
-must use the range value.
+**4. "The inliner's constraint insertion is conservative."**
+It bites only address-observed, disjoint-range pairs; `captures(address)` and
+`nocapture` refine it over time. The fallback (insert a constraint) is always
+correct and pessimizes only stack. Cross-call reuse of unobserved objects is
+unaffected.
 
-**5. "Uncommitted objects may co-locate with anything: does that not reintroduce
-the bug?"**
-No: (a) no fold reads uncommitted objects (F5); (b) every observation reads the
-same placement `Π`; (c) M1 still forbids co-locating may-colliding ranges. The
-uncommitted state is exactly today's `unnamed_addr`-style "may or may not be
-equal, consistently", made coherent by the single placement.
+**5. "Observedness appears in split/merge preconditions, and observation is
+erased by folds."**
+Fixed by construction: a `frame.separate` constraint *is* an operand use of
+both objects, so it keeps them "observed" for the precondition even after the
+comparison folded. The same-object offset fold (F2) writes its own constraint
+for exactly this reason. Observedness remains a *rewrite precondition*, never a
+semantic property.
 
-**6. "The inliner rule (2.6.7) will cost stack."**
-It bites only for *address-observed* callee objects merged into
-*address-observed* caller groups. Objects that may be live together are already
-separated by M1; the rule concerns disjoint-range observed objects. The
-fallback (fresh group) is free of correctness risk; `captures(address)`
-annotations recover precision as frontends add them. This is strictly more
-permissive than a model that would forbid cross-frame merging altogether.
+**6. "No sub-extents means SROA loses field-level reuse."**
+Address-unobserved objects can still be split into separate objects (the common
+SROA case); address-observed objects keep their identity, so a dead field's
+bytes inside a live struct are not reused. Frontends can split objects they
+control. If measurement shows a real cost, sub-extent ranges are a compatible
+extension (`08` §8.2).
 
-**7. "You lose the `foldAllocaCmp` optimization."**
-Yes, deliberately. It is the `#34450`/`rust#130388` unsoundness: a per-comparison
-choice cannot satisfy a program that enumerates addresses. The reproducer no
-longer fires in this checkout for unrelated reasons, so the measured cost so
-far is zero; if it ever matters, the honest fix is a shared-model
-`address_unpredictable` property, not a syntactic proxy.
+**7. "The verifier cannot check the fold⇒constraint discipline."**
+Correct, and it is the one core pass obligation. It is local to the fold helper
+and testable per fold site; the debug checker `-verify-frame-folds` re-runs the
+decision on surviving comparisons and catches constants whose justification is
+missing. The status quo has no such discipline at all.
 
-**8. "The verifier cannot check M1/M2 statically."**
-Correct, and by design: placement is a code-generation artifact, not IR text.
-The certificate (`-verify-frame-layout`) recomputes the relation from the final
-IR and checks the emitted frame, in the same way `-verify-machineinstrs` checks
-codegen. The always-on verifier checks the *lifetime structure* (V1–V5), which is
-what the "no use-walking" requirement is about.
+**8. "Ranges are prescriptive, so the compiler cannot improve a too-wide
+frontend declaration."**
+That is the point: shrinking a declared range changes observable address
+relations (`#132085`; Ralf's monotonicity rule) and is what broke this area for
+five years. Frontends that know tighter scopes (Julia, C++ temporaries) declare
+them; objects whose address is never observed can still be narrowed freely
+because nothing observes the difference.
 
-**9. "Passes that shrink/split can still break things."**
-Those are the only pass obligations, and all are pessimization-only: the safe
-fallback (widen, keep the object, use sub-extents) is always available, and the
-dangerous direction is detected by the debug checkers (`-verify-range-conservation`,
-`-verify-frame-folds`, `-verify-frame-groups`). Compare the status quo, where
-`StackColoring` shrinks by default and nothing detects it.
+**9. "The old bitcode upgrade sets `distinct` broadly."**
+It reproduces exactly the old compiler's assumption for observations that
+already exist in the bitcode; it costs reuse for observed objects in old
+modules, never correctness. New frontends emit precise ranges and constraints.
 
-**10. "Compile time."**
-One commit (one `MayCollide` + greedy), one layout (packing), one upgrade pass
-(legacy only), verifier rules that are local or single reachability queries. The
-deleted work: marker matching, `GetUnderlyingObjects`, the degenerate-slot
-logic, IR rewriting in `StackColoring`, and the family of pass special cases for
-markers.
+**10. "`icmp` of disjoint-range objects is not folded; is that a regression?"**
+It is the project rule (a comparison folds only when the ranges overlap). The
+measured `7zip` fold and every comparison of simultaneously-live objects are
+preserved; the disjoint-scope comparisons of `#107975` are exactly the ones
+whose folding produced the unsoundness.
 
-**11. "EH/`setjmp`/threads."** R-CALL/R-UNWIND/R-SUSPEND/R-LONGJMP cover them;
-the `setjmp` rule is conservative but rare, and `Π` fixed per activation makes
-`longjmp` see the same addresses (the `#196542` bug shape is impossible).
+**11. "Compile time."**
+One layout (packing over an explicit relation), one upgrade pass (legacy only),
+verifier rules that are local or one reachability query per range site. Deleted:
+marker matching, `GetUnderlyingObjects`, degenerate slots, IR mutation in
+coloring, and the previous candidate's commit/colouring machinery.
 
-**12. "Sanitizers trap where the spec says poison."** Unchanged convention
-(`#194940`); AGS gives the sanitizer exact, direct regions to instrument.
+**12. "EH, coroutines, `setjmp`, threads, sanitizers."** Covered by
+`02` §2.3 and `05` §5.6/§5.7; `Π` is fixed per activation, frames are disjoint,
+`returns_twice` is conservative, ranges are the sanitizer brackets.
 
-**13. "Dynamic allocas are left inconsistent."** They keep today's semantics
-exactly (`04` C8); AGS adds the frame-disjointness axiom (M3) and stops folding
-comparisons that involve them (F9). The `stacksave`/`stackrestore` hole
-acknowledged in the 2013 `haveNonOverlappingStorage` comment becomes a rule.
+**13. "Non-integral pointers / ptrauth / CHERI."** Out of scope; `icmp`
+compares `ptrtoaddr` values; constraints are separation relations on addresses
+and stay orthogonal to non-address bits.
 
-**14. "Non-integral pointers/ptrauth/CHERI."** Out of scope; `icmp` compares
-`ptrtoaddr` values, and groups are a separation relation on address bits, which
-is orthogonal to non-address bits. Relational folds are not performed across
-groups, so no order facts leak into capability machines.
+## 8.2 Open problems
 
-**15. "The model changes `alloca` (new operand) and adds intrinsics."** True;
-the alternative (reusing `lifetime` with changed semantics) has failed for five
-years because the marker surface is movable, deletable and unfindable. The new
-names also make the upgrade safe (no signature churn).
+1. **Constraint cleanup.** Removing `frame.separate(a,b)` when no surviving use
+   can observe the pair (the folded value died and there is no other
+   observation) would reclaim the residual waste. It needs an exact
+   "observation" analysis; it must never be required for soundness.
+2. **Exact `MayOverlap` cost.** The per-pair product check is `O(V+E)` per pair;
+   the cheap may-live over-approximation is always available. Budgets/algorithms
+   for very large functions are unmeasured.
+3. **Inliner precision.** How much the capture-based conservative rule costs on
+   real code, and how much `captures(address)` recovers; measurement needed.
+4. **No sub-extents.** SROA field-level splitting of address-observed objects is
+   lost; if it matters, sub-extent ranges (`frame.range(%o, off, size)` with the
+   intra-object concurrency rules) are the extension, at the cost of verifier
+   and layout complexity.
+5. **Same-object offset folds (F2).** They insert a constraint between two GEPs;
+   the layout treats it as "the object is not split". A cleaner encoding
+   (an "offsets observed" mark) may be preferable if it shows up in profiles.
+6. **`parallel_alloca` and vectorizers.** Per-lane identity as separate objects
+   or `distinct`; the canonical lowering needs a worked design once the RFC
+   settles.
+7. **`#34450`-family folds.** Not covered; a shared-model
+   `address_unpredictable` property is the only sound route, and it is
+   heap-model work.
+8. **Cross-function constraints.** An interprocedural version could share
+   storage across calls when objects are known dead at each other's live points;
+   today only the inliner does this, per call site.
+9. **Frontend range precision.** The measured +0.71 % (first-use off, 21 TUs) is
+   an upper bound; the real cost depends on how precisely clang/Rust/Julia
+   declare scopes and on temporaries getting ranges (D74094).
+10. **Formal proofs.** Refinement lemmas of `02` §2.6 are hand proofs; llubi's
+    enumerating mode is the executable check. Miri/Alive2 are not authorities.
+11. **Sanitizer trap-vs-poison.** `#194940`'s convention remains: a trap on a
+    dead load is stricter than the poison rule when the value is unused.
 
-## 8.2 Open problems (deliberately not resolved here)
+## 8.3 Comparison with the candidate designs
 
-1. **Exact `MayCollide` cost and budget.** The exact pairwise product check is
-   `O(V+E)` per byte-overlapping range-site pair. Real functions may have many
-   co-grouped candidate pairs; the cheap over-approximation is always available
-   (sound, less reuse). A budget/rejection rule (producer must split the group)
-   or a better algorithm (product automata for all pairs at once) is needed;
-   the prototype measurement is the arbiter.
-2. **Commit policy tuning.** The default gate is "live and foldable
-   comparison"; a cost model (object size, comparison weight, hotness) could
-   tighten or loosen it, and the choice among compatible groups for a
-   conflict-involved object is a pure colouring-quality parameter. A **fold
-   ledger** — reference-counting the separation on the folded constant, so the
-   pair can be re-merged when the constant dies and no surviving observation
-   connects them — is the conceivable way to reclaim the residual waste
-   (`05` §5.3) without reintroducing a fold-created *precondition*; it must
-   never be required for soundness. Needs measurement before anyone writes it.
-   The model is policy-agnostic.
-3. **Independent splits for observed objects.** AGS forbids them unless the
-   object is unobserved. A finer condition ("the surviving observations cannot
-   distinguish the pieces") would recover some SROA cases; it needs an
-   observation analysis. The deferred F2 fold keeps the door open (the
-   observation is still in the IR when the split runs).
-4. **Same-object offset folds.** Currently deferred to late passes. If
-   measurement shows a middle-end loss, the alternative is a monotone
-   "offsets-observed" mark on the object set by the folding pass (blocking
-   independent splits); this is designed but not adopted.
-5. **`parallel_alloca` and vectorized locals.** One instruction, many
-   activations; AGS expresses per-lane identity as separate objects or groups,
-   but the canonical lowering and its verifier rules need a worked design once
-   the RFC settles.
-6. **`#34450`-family folds.** Not covered; a shared-model
-   `address_unpredictable` property (or a module-level "avoid constant
-   addresses" rule) is the only sound route, and it is heap-model work.
-7. **Cross-function groups.** Whether objects of a caller and a callee could
-   share storage when known dead at each other's live points (an interprocedural
-   partition). Today's model does not attempt it; the inliner's injective
-   remapping is the only cross-frame mechanism.
-8. **Exactness of the cheap `MayCollide`.** The candidate filter (may-live
-   sets) should be proven sound (it is: disjoint may-live sets at every block
-   imply no simultaneous liveness) and its precision measured.
-9. **Verifier integration.** `frame-commit` is expected early; its interaction
-   with LTO/ThinLTO pipelines, `-O0`, JIT and the new pass manager needs a
-   scheduling design (the model only requires "before folds and before the
-   layout").
-10. **Formal proofs.** The refinement lemmas of `02` §2.6 are hand proofs; a
-    machine-checked version (llubi enumerating mode over the catalogue, or a
-    small Coq/Alive2-style model) is future work. Miri/Alive2 are not
-    authorities; llubi is.
-11. **`structured.alloca` interior access.** Groups/ranges work at the base;
-    interior pointers remain target-layout-dependent. Whether the layout engine
-    can honor groups for interior subobjects is unverified.
-12. **`returns_twice` precision.** The conservative rule treats all ranges
-    opened before the call site as may-live there; a finer model is possible but
-    not needed for soundness.
+Five candidates were produced in the proposal phase (`work/proposals/`); ESC
+supersedes the selected first-generation design (AGS) after review.
 
-## 8.3 Comparison with the other four candidates (why AGS)
+| Criterion | D1 (slots+tags) | D2 (pin) | D3 (markers) | D4 (layout) | D5/AGS (groups) | **ESC** |
+| --- | --- | --- | --- | --- | --- | --- |
+| one live range per value (C15) | yes | yes | **no** | yes | yes | yes |
+| folds read/write | tags added by folds | pin added by folds | tags | committed placement | committed partition | **constraint added by the fold** |
+| commitment machinery | CoLive + CMR | pin lifecycle | T6 | cells + placement immutability | commit pass + colouring policies | **one instruction** |
+| reuse | exact `CoLive` | colouring | exact `C` | committed | partition | layout over `MayOverlap` |
+| fold stability | CMR obligation | pin | T6 obligation | placement immutability | never-merge groups | **monotone constraints, nothing to maintain** |
+| frontend burden | new value model | new free op | none | none | groups exposed | **scopes only** |
+| IR delta | medium | small | smallest | large | large | small |
 
-The complete proposals are preserved under `work/proposals/` (not part of the
-durable deliverable). Summary of the decision:
-
-| Criterion | D1 | D2 | D3 | D4 | AGS |
-| --- | --- | --- | --- | --- | --- |
-| One live range per SSA value (C15) | yes | yes (per site) | **no** (epochs) | yes | yes |
-| Folds create IR state? | yes (tags) | yes (pins) | yes (tags) | no | **no** |
-| Fold premise robustness | CMR (pass obligation) | pin monotone (obligation) | T6 (obligation) | placement immutability (obligation) | group monotonicity (structural) |
-| Verifier well-formedness | PSD + shapes | V1–V7 | V1–V4 only | V1–V8 | V1–V5 + certificate |
-| Reuse reliability | exact `CoLive` | interference colouring | exact `C` | committed layout | partition + `MayCollide` |
-| Address stability across ranges | yes | **no** | yes | yes | yes |
-| IR change | medium | small | smallest | large | medium |
-| Upgrade cost | use rewriting | trivial | none (flag) | one pass | use rewriting with fallback |
-| Measured cost evidence | 8200-byte anchor | projections | +0.71 % (21 TUs) | equal on anchors | 8192 anchor + commit |
-
-The two strongest alternatives were D2 (smallest change, best compatibility) and
-D4 (committed layout). D2 was rejected because its fold mechanism ("fold ⇒ add a
-pin") is the very shape `#131927`/`#169361` attacks (the pin is a
-fold-created fact), and because it loses address stability across a local's live
-periods. D4 was rejected because committing *placements* (cells/offsets)
-commits more than folds need, creates a "placement never changes / same-placement
-replacement" discipline for every later pass, and is less aligned with the
-shared heap model. D3 violates the project's C15 premise. D1's fold-tag
-mechanism reduces to a pass obligation (CMR), and AGS strictly dominates it on
-the stability axis while keeping its operational clarity.
+ESC keeps what the other candidates got right — the object/range split (C15),
+fresh values per range, no zapping, one placement per execution — and replaces
+the commitment machinery they each invented with the one fact a fold actually
+needs, written where the fold happens.
 
 ## 8.4 Residual risks, ranked
 
-1. **Commit policy quality** (stack size on real code). Mitigation: prototype
-   and measure; the safe fallback (merge everything but M1) is always available.
-2. **Pass sweep for accesses** (implementation cost). Mitigation: implicit
-   ranges keep legacy code unchanged; the fallback is always the whole-function
-   range.
-3. **`MayCollide` cost** on very large functions. Mitigation: cheap
-   over-approximation; budget; splitting groups.
-4. **Debug checkers not enforced in production.** Mitigation: the checkers are
-   cheap and run in bots; the dangerous obligations are pessimization-only.
-5. **Frontend conservatism** (`captures(address)` defaults) costing stack.
-   Mitigation: annotations; the loss is bounded by address-observed disjoint
-   objects.
+1. **Fold discipline not verifier-checked** (tested and debug-checked).
+2. **Residual constraint waste** (bounded, reclaimable in future work).
+3. **Inliner conservatism** for observed, disjoint pairs (stack only).
+4. **Frontend range precision** (quality; frontends own it).
+5. **`MayOverlap` cost/completeness** (cheap sound form always available).
 
-None of these is a soundness risk; the model's correctness does not depend on
-any optimizer getting an analysis right — only on the layout obeying M1/M2,
-which is checked.
+None of these is a soundness risk: correctness rests on M1/M2 of the final
+placements, re-checked by the layout certificate.
