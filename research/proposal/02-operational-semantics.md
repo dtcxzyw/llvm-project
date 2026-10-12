@@ -355,6 +355,16 @@ Folds **never write IR state**. No tag is added, no marker is inserted, no
 group is changed. This is the property that makes `#131927` and `#169361`
 impossible: there is no fold-created justification to delete.
 
+A consequence worth stating explicitly: a pair that the *liveness* relation
+forces apart (a `MayCollide` pair, e.g. `#132085`) is **not** foldable while
+uncommitted, precisely because the liveness fact is revocable — a later range
+change can remove the collision (F6). The default pipeline runs `frame-commit`
+before folding, and the commit materializes every such pair as different
+groups; from then on the pair is foldable (F3) and the fact is permanent.
+Passes that create objects after the commit (2.6.8) run the commit again before
+folding them. An uncommitted object is therefore a missed fold, never a wrong
+one.
+
 ### 2.6.2 Extend a range
 
 Moving an opener earlier, an end later, or deleting an end: always sound.
