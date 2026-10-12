@@ -413,9 +413,13 @@ Two forms:
   comparisons that involved them can change. Allowed only when the object's
   address is **unobserved** (no `icmp`/`ptrtoint`/`ptrtoaddr`, no
   address-capturing call, no escaping store of the pointer) **and** no fold
-  consumed its last observation. The pieces get fresh groups (or join groups of
-  other unobserved objects) — a refinement (assigning groups only removes
-  co-location freedom, 2.6.6).
+  consumed its last observation. The pieces **inherit the parent's group and
+  `distinct`**, which preserves every separation the parent had (so a fold that
+  used the parent's group difference stays true). Fresh groups for the pieces
+  are also sound (strictly more separation) but lose the parent's sharing
+  opportunities; joining any *other* existing group is not allowed, because a
+  "syntactically unobserved" group member may have been the comparand of a fold
+  whose observation was already consumed (2.6.6).
 
   The fold interaction is the subtle one: a same-object offset comparison
   (`gep %o,0` vs `gep %o,4`) can be folded and thereby erase the observation.

@@ -172,6 +172,19 @@ when the splitting/merging pass looks. Violating the rule can change forced
 inequalities into placement-dependent ones; the `-verify-frame-folds` checker
 (§3.5) catches folded constants whose justifying separation no longer exists.
 
+**Observedness is a rewrite precondition, never a semantic property.** Nothing
+in the machine, the groups or the fold rules asks whether an address is
+observed: adding a use cannot change a program's meaning, and no fold is
+justified by observedness (`04` C1). It appears only when a transformation
+changes *which address facts exist* (an independent split, a merge, a
+cross-frame group merge): such a rewrite is behaviour-preserving exactly when
+no surviving use can observe the difference, so the pass checks that condition
+in the current IR, at the moment of the rewrite. There is no future peeking: if
+the condition does not hold, the pass uses the always-available fallback
+(sub-extent split, keep the object). This is the same kind of precondition
+`isAllocaPromotable`, `PointerMayBeCaptured` and `captures(address)` already
+express today.
+
 ### 3.3.3 Inlining (2.6.7)
 
 The inliner may merge a callee group into a caller group only if all objects in
