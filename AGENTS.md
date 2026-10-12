@@ -88,6 +88,8 @@ published website:
 - Clarifying questions must drive toward shared understanding by walking the design tree and resolving decision dependencies; each question must cover purpose, constraints, success criteria, or scope boundaries as appropriate, include all viable options, avoid requiring free-form input, and state the recommended answer.
 - After the user approves execution, keep going until the full planned task is complete. Do not stop for intermediate progress reports, return control while the approved goal is only partially implemented, or ask whether to continue with obvious next steps, natural follow-ups, or clear previews, summaries, or refinements unless a genuine blocker, real ambiguity, or material risk requires user input.
 - If something should obviously be done now, do it instead of deferring it to "later", "next", or a "follow-up". When reviewing or refining in-progress work, immediately implement any concrete fix you understand and that is not blocked.
+- Think before making a suggestion: propose an action only when the current task actually requires it and it would clearly improve the outcome. Do not offer edits, document changes, follow-up work, or "if you want, I can ..." options merely because they are possible, and do not propose changes while the user is reviewing or accepting a deliverable.
+- Never end a response with an unsolicited offer to modify files or continue work. If a modification is needed, either make it as part of the task or report it as a finding, not as an optional proposal; if no action is needed, say so and stop.
 - Resolve encountered difficulties autonomously whenever possible.
 - When handing control back to the user after task completion, end the response with `Done.`
 
