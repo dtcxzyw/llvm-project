@@ -115,11 +115,16 @@ names also make the upgrade safe (no signature churn).
    (sound, less reuse). A budget/rejection rule (producer must split the group)
    or a better algorithm (product automata for all pairs at once) is needed;
    the prototype measurement is the arbiter.
-2. **Commit policy tuning.** The optional "separate fold-valuable pairs"
-   heuristic is off by default; whether some programs want it (and with what
-   cost model: object size, comparison weight, hotness) needs measurement.
-   Likewise, which compatible group a conflict-involved object joins is a pure
-   colouring-quality parameter. The model is policy-agnostic.
+2. **Commit policy tuning.** The default gate is "live and foldable
+   comparison"; a cost model (object size, comparison weight, hotness) could
+   tighten or loosen it, and the choice among compatible groups for a
+   conflict-involved object is a pure colouring-quality parameter. A **fold
+   ledger** — reference-counting the separation on the folded constant, so the
+   pair can be re-merged when the constant dies and no surviving observation
+   connects them — is the conceivable way to reclaim the residual waste
+   (`05` §5.3) without reintroducing a fold-created *precondition*; it must
+   never be required for soundness. Needs measurement before anyone writes it.
+   The model is policy-agnostic.
 3. **Independent splits for observed objects.** AGS forbids them unless the
    object is unobserved. A finer condition ("the surviving observations cannot
    distinguish the pieces") would recover some SROA cases; it needs an

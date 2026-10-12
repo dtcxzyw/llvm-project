@@ -75,6 +75,21 @@ disappeared fold-relevant overlap is at most one unreclaimed slot; the cost of
 re-merging is a miscompile class. Non-fold-relevant pairs are never separated in
 the first place, so they do not have this cost at all.
 
+**Residual waste, and why it is accepted.** A pair can be materialized and still
+never fold: a folding pass may decline, or the folded constant may later become
+dead. Then the permanent separation buys nothing. The default minimizes this by
+(i) requiring a *live* and *foldable* comparison (the gate above) and (ii)
+re-running the commit after operand canonicalization, so a comparison that only
+becomes foldable later is materialized then. What remains is at most one
+unreclaimed slot per such pair. AGS does not try to reclaim it by tracking
+folded constants and re-merging: that would reintroduce fold-created state (the
+D2-style pin) and, with it, the `#131927` class. A "fold ledger" (a reference
+count on the pair, decremented when the folded constant dies) is conceivable and
+is listed as an open problem (`08` §8.2), but it is complexity bought with a
+bounded quality gain, not a correctness requirement. The measurement plan
+(`07` §7.7) counts materialized pairs that produced no fold; if that number is
+significant, the gate (or the ledger) is the knob to turn.
+
 ## 5.4 The layout
 
 Given the final IR, the layout pass computes the separation relation:

@@ -168,6 +168,7 @@ Test suites for `llubi`:
 | no stack regression | frame sizes over llvm-test-suite at `-O2`/`-Os` (today vs AGS with the commit's default policy), with the `foo` example as a known-equal anchor, and the `#143800` prototype's bar (0 % exec, 0 % compile, −0.1 % code, −1.4 % stack) as the reference |
 | no compile-time regression | `-ftime-report` for `frame-upgrade`/`frame-commit`/`frame-layout`; verifier delta under `-verify-each` |
 | reuse quality | size of the committed partition (groups per function), number of separate extents, total frame bytes; count of fold-relevant separations and of uncommitted conflicting pairs |
+| fold materialization quality | how many materialized fold-relevant pairs actually folded; the residual waste metric (materialized pairs with no fold) and its frame-size cost |
 | correctness | `llubi` enumerating mode over the catalogue; `alive2`-style checks where the model is expressible (not an authority) |
 | sanitizers | `-fsanitize=address,hwaddress,memory` test runs; `-fsanitize-address-use-after-scope` |
 | coroutines | frame-size tests (`#43598`, `#88806` cases) |

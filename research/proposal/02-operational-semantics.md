@@ -519,7 +519,13 @@ with group operands on the objects it commits. Algorithm (deterministic):
    can only add conflicts). An edge `(o1,o2)` is **fold-relevant** iff
    `MayCollide(o1,o2)` **and** the function contains a live equality/inequality
    comparison between the two objects (directly, or through `ptrtoint` values
-   that can be re-fused). Only fold-relevant edges are materialized as groups:
+   that can be re-fused) **that satisfies the fold side conditions**
+   (`computePointerICmp`: known non-zero sizes, constant offsets, in-bounds
+   distance). A comparison that is dead, or that cannot be folded in the current
+   IR, does not justify a permanent separation: it is evaluated at run time, and
+   a later re-run of the commit (after the operands have been canonicalized)
+   materializes the pair if it becomes foldable. Only fold-relevant edges are
+   materialized as groups:
    - correctness does not depend on the group, because M1 already forces the
      layout to separate a `MayCollide` pair while the overlap lasts;
    - a `MayCollide` pair that no comparison uses is deliberately **not**
