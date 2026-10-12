@@ -78,10 +78,13 @@ sites, 1–3 in practice). The same question asked pairwise across *different*
 objects is `MayCollide`; its per-pair form is a 4-state product reachability
 from `opener(r1)` to `opener(r2)` avoiding the ends of `r1` (and symmetrically),
 and the cheap sound form is the same may-live union intersected at blocks.
-*Repair if violated*: drop the offending `end`s (widening) for clause 1; split
-the object's ranges into byte-disjoint sub-extents, or fall back to one
-whole-object range, for clause 2. Both are always available, so the rule is
-producible (`04` C7).
+*Repair if violated*: if two sites' live periods overlap, merge them into a
+single range (delete the later opener, rewrite its uses to the surviving range
+value, delete the surviving range's `end`s inside the merged period); or, as the
+total fallback, drop all ranges of the object and rewrite all uses to the object
+value (the implicit whole-function range). Both are widening (sound) and
+well-formed; the first preserves more precision. Merely deleting an `end` is
+*not* a repair when it would leave two overlapping live ranges of the object.
 
 **Not a rule**: nested ranges of *different objects*, loops, `goto` into a
 scope, missing `end`s, `end`s on paths that never opened — all accepted (the
@@ -201,6 +204,38 @@ regardless.
 New objects are uncommitted; passes that want folds on them run `frame-commit`
 again. This is an optimization obligation, not a correctness one.
 
+### 3.3.7 Maintaining V4 across transformations
+
+`frame.range`/`frame.end` are *state* operations (an opener allocates a fresh
+instance, an end kills one). They are not speculatable, not CSE-able, not
+hoistable out of loops, and not sinkable across accesses — the treatment today's
+`lifetime` markers get, but with a defined repair. Passes that clone, move or
+delete them have these rules:
+
+- **Cloning a range site** (unrolling, versioning, tail/block duplication)
+  creates a new site; if the clone's live region can overlap another range of
+  the same object with byte-overlapping extents, the pass must first merge the
+  periods into one range, or drop the object's ranges.
+- **Hoisting an opener** (to a dominator or out of a loop) widens liveness, but
+  the per-iteration `end`s inside the extended region would then kill the single
+  instance on the first pass; the pass must delete those `end`s as well (merge
+  the periods) for the change to be a widening at all.
+- **Moving an end later / deleting an end**: a widening, but if the widened
+  region overlaps another range of the same object, merge the two periods into
+  one range.
+- **Moving an end earlier / an opener later**: a shrink that needs the no-access
+  proof (2.6.3); without it, decline.
+- **Total fallback** (always available, never touches address facts): delete all
+  `frame.range`/`frame.end` of the object and rewrite all uses to the object
+  value. The object then has its implicit whole-function range: sound
+  (widening), well-formed (no explicit ranges), costing only reuse.
+
+The verifier enforces the result: a pass that produces overlapping live ranges
+of one object or a re-entered site is rejected with a local diagnostic — it can
+never be silently accepted, which is the difference from today's movable
+markers. No address fact (group, `distinct`, fold) is affected by any of these
+repairs.
+
 ## 3.4 Producibility
 
 Every rule has a total fallback, so producers can always satisfy the verifier:
@@ -210,7 +245,7 @@ Every rule has a total fallback, so producers can always satisfy the verifier:
 | V1 groups | omit the group (uncommitted); `frame-commit` assigns one |
 | V2 static objects | keep the alloca dynamic (out of the model; no folds) |
 | V3 range shapes | use the object's implicit whole-function range |
-| V4 no re-entry | drop the end (widen) or hoist the range; never lose correctness |
+| V4 one live range per byte | merge the object's periods into one range, or drop all of its ranges (implicit whole-function range); both widen and stay well-formed |
 | V5 scoping | per-function structure is automatic |
 | V6 layout | a fresh extent is always legal; the layout never fails |
 

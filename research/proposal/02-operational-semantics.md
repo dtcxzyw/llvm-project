@@ -369,10 +369,13 @@ one.
 
 ### 2.6.2 Extend a range
 
-Moving an opener earlier, an end later, or deleting an end: always sound.
-Accesses become more defined and M1 can only grow (more separation constraints,
-handled by the layout). No group change is needed: M1 is re-checked by the
-layout, which simply refuses to co-locate the new collisions.
+Moving an opener earlier, an end later, or deleting an end: always sound
+*semantically*. Accesses become more defined and M1 can only grow (more
+separation constraints, handled by the layout). No group change is needed: M1
+is re-checked by the layout, which simply refuses to co-locate the new
+collisions. The edit must also keep the IR well-formed: if the extended region
+overlaps another range of the same object, the pass must merge the two periods
+into one range rather than leave two overlapping ranges (`03` §3.3.7).
 
 ### 2.6.3 Shrink a range
 
