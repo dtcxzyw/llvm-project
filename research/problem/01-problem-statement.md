@@ -86,7 +86,7 @@ Status: **stated in LangRef (2026 wording).**
   separately since the `ptrtoaddr` introduction.
 - The `Object Lifetime` section states that `ptrtoint`, `getelementptr` and
   `icmp` are allowed on dead objects and "return a valid result" (loads from
-  dead stack objects were changed to return `poison` in 2025, see §2.4).
+  dead stack objects were changed to return `poison` in 2025, see `02` §2.1).
 
 Why it is desirable: it is what the C/C++/Rust specifications and users expect
 in the integer domain. Rust's `usize` cast of a pointer is specified as an

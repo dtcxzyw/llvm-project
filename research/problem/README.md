@@ -74,7 +74,7 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
 | File | Contents |
 | --- | --- |
 | `01-problem-statement.md` | The precise problem: the contradictory assumptions, the semantic hole, why "obvious" fixes fail. |
-| `02-semantics-status-quo.md` | What LangRef, the verifier, Alive2/Miri and the relevant passes actually say and do today (LLVM 21/22-era main). |
+| `02-semantics-status-quo.md` | What LangRef, the verifier, llubi and the relevant passes actually say and do today; Alive2/Miri appear as historical positions only (LLVM 24-era main). |
 | `03-miscompilation-catalog.md` | Every known reproducer class with C/C++/Rust code, expected vs. observed, and which pass interaction causes it. |
 | `04-constraints-and-requirements.md` | The requirement list distilled from the issue discussion, with sources; includes frontend/ABI constraints. |
 | `05-optimizations-to-preserve.md` | Catalogue of optimizations that depend on the current model, with code examples; what breaks if each is removed. |

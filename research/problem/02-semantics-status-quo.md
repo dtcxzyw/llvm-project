@@ -325,6 +325,9 @@ Implementation facts that matter for semantics:
 
 ## 2.4 The formal models (Alive2 and Miri) disagree with each other and with the backend
 
+These two models document the community debate; neither is the project's
+authority. The authoritative implementation target is `llubi` (§2.5).
+
 **Alive2** (aqjune, from the bz46380 discussion, quoted in rust#42371 and
 #45725 comment 10; Alive2 source changed over time):
 
@@ -368,7 +371,40 @@ open; workaround `-fstack-reuse=none`), so this is not an LLVM-only artifact —
 it is what a straightforward implementation of "reuse dead locals' storage"
 plus "live locals are distinct" yields.
 
-## 2.5 Summary of the gaps
+## 2.5 llubi — the executable implementation target
+
+`llubi` (`llvm/tools/llubi`, the in-tree interpreter) is the project's
+implementation target for the semantics. What it implements today (this
+checkout):
+
+- Instruction-level pointer provenance: `ptrtoint` captures and exposes the
+  pointer's provenance (`Context::exposeProvenance`); `inttoptr` produces a
+  wildcard provenance that is resolved against a snapshot of the exposed
+  provenances (a use is UB if no exposed provenance allows it);
+  `getelementptr` propagates provenance without exposing it; pointer
+  comparison is address-based.
+- Stack objects are `MemoryObject`s with an Alive/Dead state;
+  `lifetime.start/end` set that state and fill the bytes with `undef`/`poison`
+  (`Interpreter.cpp`).
+
+What it does not implement yet, and what the new model must therefore specify
+first:
+
+- `lifetime.start/end` do not touch provenance: there is no invalidation at
+  the end of a live range and no fresh provenance at a new start. This is the
+  subject of #230810 (a stack-reuse program that should be UB currently
+  passes because "the provenance doesn't change between iterations"), and the
+  proposed versioning is not landed.
+- Addresses are never reused: every `MemoryObject` gets a monotonically
+  increasing address (plus padding so that a wildcard provenance resolves to
+  at most one object), so storage reuse / stack coloring cannot be judged by
+  llubi yet.
+
+The design work does not wait for these extensions: the model is delivered as
+an operational semantics (step-by-step rules), and `llubi` is extended
+afterwards to implement the same rules.
+
+## 2.6 Summary of the gaps
 
 | Property | LangRef | Verifier | InstSimplify/Combine | StackColoring | Alive2 | Miri |
 | --- | --- | --- | --- | --- | --- | --- |

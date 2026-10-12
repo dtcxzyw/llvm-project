@@ -64,6 +64,13 @@ This list is the backbone of the requirement set. It splits into:
 - **R9 (compatibility)**: existing IR (bitcode and textual), frontends and
   backends keep working; an upgrade path exists; compile time and optimization
   results are not sacrificed.
+- **R10 (operational semantics)**: the model is delivered as an abstract
+  machine — step-by-step executable rules for allocation, lifetime
+  boundaries, address computation, access and comparison — not only as an IR
+  shape. `llubi` is the implementation target and is extended afterwards to
+  implement the same rules; its current lack of stack-lifetime and
+  address-reuse support (#230810) is a downstream TODO, not a prerequisite
+  for the design. Miri and Alive2 are not authoritative references.
 
 ## 4.2 Constraints derived from the issue discussions
 
@@ -419,6 +426,42 @@ out of the static model but must not break
   stack, Sanjoy Das t/52381) must remain legal, and the "escaping" rules for
   both must match.
 
+### C15. Provenance over an alloca's live ranges
+
+The instruction-level pointer/provenance rules are settled and implemented in
+`llubi` (`02` §2.5): `ptrtoint` captures and exposes provenance; `ptrtoaddr`
+and `icmp` capture only the address; `getelementptr`/`bitcast`/`select`/`phi`
+propagate provenance without exposing it; `inttoptr` resolves a wildcard
+provenance against the exposed set, and no match is UB. What the model must
+add on top of that, for `alloca` + `llvm.lifetime.start/end` only:
+
+- **Per-live-range identity**: each `lifetime.start`..`lifetime.end` period of
+  an alloca is a distinct object, even when storage reuse gives it the same
+  address as another period or another object; provenance must distinguish
+  them.
+- **Invalidation at `lifetime.end`** (and at function return): the live
+  range's provenance stops granting access; pointers remain usable for
+  address computation (`gep`/`ptrtoint`/`ptrtoaddr`/`icmp` return valid
+  results), while loads return poison and stores are UB.
+- **Fresh provenance at `lifetime.start`**: starting a dead object begins a
+  new live range with new provenance; repeated or nested starts (t/88931)
+  must have a defined effect; renewal must be expressible without changing
+  pointer values in place (SSA), so that address computations may be hoisted
+  across the boundary.
+- **Exposure is bound to the live range**: an address exposed via `ptrtoint`
+  must not be usable through `inttoptr` to access the object after
+  `lifetime.end`, nor to access a later live range that happens to reuse the
+  address.
+- **Reuse never unifies identity**: storage reuse is a permission for
+  non-overlapping live ranges; it never merges two live ranges into one
+  object.
+- **`icmp` stays provenance-free**: provenance must never justify an
+  `icmp`/`ptrtoint` fold; equality and its consistency regime are the
+  address-level requirements (R3, R6), separate from provenance.
+
+`llubi` does not implement this live-range closure yet (#230810); that is a
+downstream TODO tracked by R10, not a prerequisite for defining the rules.
+
 ## 4.3 Constraints implied by "expected solution must express X"
 
 In terms of Verifiable-IR / semantics terminology (used by verifier and
@@ -451,7 +494,8 @@ transformation design):
    references (C++), `goto`/EH-unwinding early exits, coroutine frames,
    `byval`/`sret` ABI copies, GC frames, `alloca`-scopes in MLIR, and
    `structured.alloca` (C11, C12).
-8. **The result must be checkable by an operational semantics**, because the
-   verification tools (Alive2, Miri, llubi) and the sanitizers need to decide
-   liveness and identity at run time; the current model fails this (Alive2 and
-   Miri disagree; ASan gives up; llubi struggles, see `#230810`).
+8. **The result must itself be an operational semantics** (R10): stepwise
+   rules that can be executed, so that `llubi` can implement and check them;
+   this is the primary acceptance criterion. The current model fails this
+   (Alive2 and Miri disagree with the backend and with each other; ASan gives
+   up; llubi cannot judge stack lifetimes or address reuse, see `#230810`).

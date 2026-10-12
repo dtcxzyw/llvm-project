@@ -194,6 +194,13 @@ computations survive it; if the answer is "no zapping", then the frontend
 cannot express "this escaped address may change" (needed for C's two-scope
 example, Rust's StorageRefresh, and C++ temporaries whose lifetime ends).
 
+The project treats the per-instruction pointer/provenance rules as settled
+(implemented in `llubi`, `02` §2.5); what is open here is their closure over
+alloca live ranges — invalidation at `lifetime.end`, renewal at
+`lifetime.start`, and behavior under address reuse. That closure is part of
+the model to be designed; `llubi`'s inability to judge such programs is a
+downstream TODO (`#230810`), not a blocker.
+
 ## Q7. How can the frontend say "these allocations must not be coalesced"?
 
 - jdoerfert's escape prerequisite (fold only unobserved addresses) does not
