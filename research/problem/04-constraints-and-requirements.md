@@ -248,7 +248,7 @@ must be able to satisfy it
   bypassed by `goto`/`switch` gets no `lifetime.start` at all (`PR28267`
   comment in `CGDecl.cpp`), which costs the reuse. The same source variable
   can still receive markers in an inlined copy where the bypass has been
-  resolved (verified: `reproducers/c/goto-over-scope.c`), so inlining changes
+  resolved, so inlining changes
   the marker structure of one variable.
 - Passes that cannot satisfy a rule must be *compatible* with the new model:
   JumpThreading, GVN, LICM, SROA, MemCpyOpt, ASan, SafeStack, coroutines —
@@ -265,7 +265,7 @@ out of the static model but must not break
   allocas and not stack slots"). This is not a theoretical caveat: two
   marker-free dynamic allocas separated by `stacksave`/`stackrestore` do have
   the same address at run time while InstSimplify folds their comparison to
-  false (verified: `reproducers/ir/22-stackrestore-dynamic.ll`). Any "fold
+  false. Any "fold
   only when there are no lifetime markers" rule must therefore also exclude
   `stacksave`/`stackrestore` and non-entry allocas, while still losing the
   measured 7zip-style fold.

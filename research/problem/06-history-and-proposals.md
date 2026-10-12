@@ -385,8 +385,8 @@ Each entry: idea, sources, status/failure reason.
   The only mechanism by which a marker-based tag prevents reuse *today* is the
   "degenerate slot" switch (a second marker pair makes StackColoring use the
   declared regions), and the protection does not survive one InstCombine run
-  that removes the empty tag pairs (verified: `reproducers/ir/24`,
-  #131927). Any tag design therefore needs both verifier-enforced marker
+  that removes the empty tag pairs (#131927). Any tag design therefore needs
+  both verifier-enforced marker
   preservation and the backend's region semantics to actually read the tag.
 
 ### P5. `malloc`/`free`-style properly nested (de)allocations

@@ -175,13 +175,12 @@ around.
   The fold that consumes the predicate (`computePointerICmp`) additionally
   requires known non-zero object sizes and constant offsets whose distance is
   smaller than the object size: zero-sized allocas and offsets beyond the
-  object size do not fold (verified: `reproducers/ir/05`, `06`), while escape
-  and lifetimes are never consulted (`04-fold-escaped.ll`).
+  object size do not fold, while escape and lifetimes are never consulted.
 - `foldAllocaCmp()` (InstCombine): if an alloca does not escape except through
   equality comparisons, each such comparison that uses the alloca in only one
   operand is folded to "not equal"; comparisons of two offsets of the alloca
   are ignored; the gate is a `CaptureTracker`, so any non-`icmp` use disables
-  the fold (`reproducers/ir/08`). Folding *all* of them at once is the consistency strategy: the
+  the fold. Folding *all* of them at once is the consistency strategy: the
   pass collects every equality comparison and rewrites them together ("we
   only fold when … keeping the act consistent", since f1f36517b7c6 in 2015;
   generalized to multiple comparisons by nikic in 2023, D144492).
@@ -289,8 +288,7 @@ Implementation facts that matter for semantics:
   (#194940, #132952) — acknowledged bug after `#157852` changed the spec;
   fixed by teaching MemoryDependenceAnalysis that the markers are clobbers
   ("We shouldn't be ignoring PartialAlias/MayAlias lifetime intrinsics here",
-  nikic on #194940). Verified not to hoist in this checkout
-  (`reproducers/ir/21`).
+  nikic on #194940); it no longer hoists in this checkout.
 - **SimplifyCFG** speculates loads out of `lifetime.end` regions (#141892).
 - **JumpThreading** used to turn a lifetime operand into a PHI, which the
   verifier rejects after `#149310` (`#167733`); such pass-order bugs were
@@ -299,8 +297,8 @@ Implementation facts that matter for semantics:
   The pattern remains the general escape hatch: passes that cannot preserve
   the operand shape simply delete the annotation.
 - **The inliner** adds marker pairs around inlined allocas that had no markers
-  of their own: one start but one end *per exit path* (verified:
-  `reproducers/ir/23`), i.e. marker multiplicity is normal, and a slot with
+  of their own: one start but one end *per exit path*, i.e. marker
+  multiplicity is normal, and a slot with
   more than one pair becomes "degenerate"/conservative in StackColoring
   (see 2.3.2).
 - **InstCombine** deletes empty `start`/`end` pairs for *captured* allocas,

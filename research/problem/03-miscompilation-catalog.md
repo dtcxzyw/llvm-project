@@ -139,7 +139,7 @@ The second variant stores the pointer bytes via `memcpy` and compares with
 `memcmp` itself returned 0. Re-run in this checkout the two agree
 (`memcmp` returns 0, its comparison with 0 is true); that particular
 observation was fixed by a later change, while the address comparison
-inconsistency remains (A3/A4 and `reproducers/c/a5-memcmp.c`). Also reported
+inconsistency remains (see A3/A4). Also reported
 against GCC (PR 93010). efriedma: "non-aliasing doesn't mean non-equal … We
 have to construct a different proof to simplify value comparisons" — and the
 existing proof comment in InstructionSimplify "isn't considering stack
@@ -162,8 +162,8 @@ Two refinements found while re-verifying: the *integer* comparison over
 InstSimplify, so both observations may fold to the same constant (consistent
 with each other, but wrong at run time if storage is reused); and if the
 integer values go through memory so that they cannot be folded, the pointer
-comparison folds while the integer comparison survives
-(`reproducers/ir/07-ptrtoint-vs-icmp.ll`). A rule that only stops folding the
+comparison folds while the integer comparison survives. A rule that only
+stops folding the
 integer side is therefore not sufficient: the address decision has to be one
 commitment for every observation form.
 
@@ -204,7 +204,7 @@ unrelated change in clang 20); rust#130388 open, P-low, miscompile+unsound
 labels. Re-verified in this checkout: `test()` compiles to a direct tail call
 to `sink()` (the loop is proven to find the address), so the specific
 reproducer no longer folds to `unreachable`; the `foldAllocaCmp` syntactic
-proxy it relies on is still present (`reproducers/ir/08`).
+proxy it relies on is still present.
 
 ## Class B — Storage merged even for overlapping lifetimes or live objects
 
@@ -381,7 +381,7 @@ which moves code has to be aware of that, and we have a problem which is
 current context-free which must become context-sensitive." Status: open; the
 spec was adjusted (poison loads), and nikic's #157852 commit message still
 names LICM store scalar promotion as the one transform violating the "stores
-are UB" rule. **Re-verification caveat**: the original C reproducer is
+are UB" rule. **Caveat**: the original C reproducer is
 invalid independently (the variable escapes its scope; fhahn in the issue),
 and simple IR constructions with a marker-bracketed loop body are not
 promoted in this checkout (the markers alias the alloca and block LICM).
@@ -536,8 +536,7 @@ runtime correctness models (GC frames).
 - **Dynamic allocas with `stacksave`/`stackrestore`** (`llvm-bugzilla-archive`
   family; acknowledged in the InstSimplify comment): two marker-free allocas
   in different non-entry blocks can share an address at run time while the
-  fold says they are unequal. Verified unchanged in this checkout:
-  `reproducers/ir/22-stackrestore-dynamic.ll` (unfolded `lli` exit 1, folded
+  fold says they are unequal (observed with `lli`: unfolded exit 1, folded
   exit 0). This is the same class of unsoundness as the lifetime bugs but
   independent of the markers; it shows that "no markers" is not a sufficient
   precondition for a fold either.
@@ -636,22 +635,6 @@ These confirm the three core mechanisms (InstSimplify fold, integer
 consistency, StackColoring merging) are all still present and observable with
 the default optimization pipeline of this checkout.
 
-### Verification battery
-
-`reproducers/run.sh` (with recorded output in `reproducers/golden-run.txt`)
-extends the list above to 36 executable assertions covering all classes:
-the fold predicate variants (`ir/02`–`08`), marker deletion and dead-path
-elimination (`09`, `10`), DSE and load semantics (`11`–`13`), the verifier
-(`14`, `15`), StackColoring first-use (`16`–`18`), `byval` and malloc scope
-(`19`, `20`), the fixed GVN hoist (`21`), dynamic allocas + stackrestore
-(`22`), inliner marker synthesis (`23`), and tmiasko's tag proposal (`24`).
-`reproducers/audit.sh` checks 28 structural statements of this dossier
-against the sources. Findings from that round that changed the catalogue:
-the `memcmp` observation in A5 is consistent now; the #34450 reproducer is
-resolved by unrelated loop analysis; #194940/#132952 and #151785/#167733 are
-fixed; the LICM store-promotion item (C4) has no live reproducer; and the
-stackrestore hole (`ir/22`) plus the inliner's marker multiplicity (`ir/23`)
-are additions.
 
 ## Class F — Historical (for completeness)
 

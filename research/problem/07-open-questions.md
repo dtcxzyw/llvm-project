@@ -95,14 +95,13 @@ required for the same alloca across live periods (coroutines assume yes)?
 - Marker *multiplicity* is what the backend actually reads: one pair per slot
   enables first-use narrowing; more than one pair switches the slot to the
   conservative marker-based regime (`StackColoring.cpp`, "degenerate slots").
-  Inlining itself produces multiplicity (one start, one end per exit path;
-  `reproducers/ir/23`), and InstCombine freely deletes empty pairs
-  (`reproducers/ir/24`), so "how many markers a slot has" is not a stable
+  Inlining itself produces multiplicity (one start, one end per exit path),
+  and InstCombine freely deletes empty pairs, so "how many markers a slot
+  has" is not a stable
   property of the program either.
 - Outside the marker world, "live" is also undefined for dynamic allocas:
   `stacksave`/`stackrestore` lets two marker-free allocas occupy the same
-  address while the fold treats them as unequal
-  (`reproducers/ir/22-stackrestore-dynamic.ll`), so any liveness criterion
+  address while the fold treats them as unequal, so any liveness criterion
   based on markers alone is incomplete.
 - The strongest constraint on changes: Ralf Jung's monotonicity rule
   (llvm-dev 2021, quoted in `04` C2) — a lifetime change is illegal if it adds
@@ -150,9 +149,10 @@ jdoerfert's outlining example, Ralf's dead-branch example in rust#107975,
 inconsistency (#54002). Current status of the examples: #34450's reproducer
 is accidentally fixed (unrelated loop analysis), #54002's contradiction is
 not constructible because the fold requires the other observer to be a
-non-capture (`reproducers/ir/20`), but the commitment criterion itself is
+non-capture, but the commitment criterion itself is
 still not enforced anywhere; the #169361 pattern (a never-executed path
-changing the address relation) remains live (`reproducers/ir/10`). The mechanism for committing is unspecified: a
+changing the address relation) remains live. The mechanism for committing
+is unspecified: a
 layout decision? an attribute? a global analysis?
 
 Related: is there a difference between "the program's behavior is

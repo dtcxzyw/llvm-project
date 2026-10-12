@@ -164,8 +164,7 @@ same comparison".
      outside the lifetime); the LICM store-promotion case (#51838) could not
      be reproduced from a defined program in this checkout (see `03` C4);
      GVN PRE above `lifetime.start` (#194940, #132952) is **fixed** (MDA now
-     treats the markers as clobbers; verified in
-     `reproducers/ir/21-gvn-hoist-194940.ll`).
+     treats the markers as clobbers).
    - they can be hidden from consumers: the backend resolves the pointer
      through `GetUnderlyingObjects` with a depth limit, so deeply cast pointers
      silently lose markers (#16467); passes that clone code can introduce
@@ -247,17 +246,17 @@ because it is the strongest evidence that the problem is genuinely hard.
   criterion is also unstable: a comparison justified while `A` and `B` are
   both live becomes invalid once InstCombine removes the now-empty
   `start(B); end(B)` pair, because the lifetimes become disjoint and may then
-  share storage. Both sequences are executable in this checkout:
-  `reproducers/ir/10` deletes the only overlapping path through
-  `llvm.assume`, `reproducers/ir/09` deletes the overlapping prefix pair.
+  share storage. Both effects are observable in this checkout: in the
+  `llvm.assume` version the pipeline deletes the only overlapping path, and
+  InstCombine deletes the overlapping prefix pair.
 
 - **"Fold only when neither alloca has lifetime markers."** This keeps more
   optimization than removing the fold (C++ locals usually have markers, so
   the 7zip-style fold is lost either way), but it is still unsound for
   dynamic allocas: with `stacksave`/`stackrestore`, two marker-free allocas
   in different blocks share an address at run time while the fold says they
-  are unequal (verified: `reproducers/ir/22-stackrestore-dynamic.ll`, `lli`
-  exits 1 on the unfolded program and 0 on the folded program). The
+  are unequal (the unfolded program exits 1 under `lli`, the folded one 0).
+  The
   InstSimplify comment acknowledges exactly this hole ("if there's an
   @llvm.stackrestore dynamically in between two allocas, they may have the
   same address") and any local predicate must therefore also exclude

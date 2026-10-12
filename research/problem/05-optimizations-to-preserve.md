@@ -128,7 +128,7 @@ The following implementation facts are load-bearing for judging designs:
 
 - A slot with **no** lifetime markers is "always in scope" and is *never*
   merged by StackColoring (L1); marker-free allocas therefore do not get the
-  reuse benefit at all (verified: `reproducers/ir/25`).
+  reuse benefit at all.
 - A slot with **exactly one** marker pair uses the first-use/last-use interval
   (`stackcoloring-lifetime-start-on-first-use=true`), which is why #132085
   (overlapping markers) can share a slot.
@@ -136,12 +136,11 @@ The following implementation facts are load-bearing for judging designs:
   taken from the markers, conservatively. Marker multiplicity is therefore a
   semantic switch, and tmiasko's tag proposal (#45725) works only by flipping
   it: inserted tag pairs make the slot degenerate and prevent merging; one
-  InstCombine run then deletes the empty tag pairs and the protection is gone
-  (verified: `reproducers/ir/24*`).
+  InstCombine run then deletes the empty tag pairs and the protection is
+  gone.
 - The **inliner** synthesizes marker pairs for inlined allocas that had none:
-  one start, but one end per exit path of the inlined body (verified:
-  `reproducers/ir/23`). Marker multiplicity is thus produced by normal
-  inlining, without user markers.
+  one start, but one end per exit path of the inlined body. Marker
+  multiplicity is thus produced by normal inlining, without user markers.
 
 ## 5.2 Address-identity folds (R6) — the optimizations that *need* distinctness
 
@@ -165,12 +164,12 @@ regression. This optimization needs *both*:
 - an identity guarantee (two live objects differ), and
 - a way to know that `&s` cannot equal `this` even though both escaped.
 
-Verified shape (`reproducers/cpp/self-assignment-escaped.cpp`): both objects
-are allocas, both addresses are captured through an opaque call, both carry
-`lifetime.start/end` markers, and the self-assignment comparison is still gone
-from the optimized IR. Only the unconditional InstSimplify assumption can
-account for that (`foldAllocaCmp` refuses captured allocas), so this is the
-exact optimization that a replacement has to justify.
+The measured shape has both objects as allocas, both addresses captured
+through an opaque call, both carrying `lifetime.start/end` markers, and the
+self-assignment comparison still gone from the optimized IR. Only the
+unconditional InstSimplify assumption can account for that (`foldAllocaCmp`
+refuses captured allocas), so this is the exact optimization that a
+replacement has to justify.
 
 ### 5.2.2 Heap/stack disjointness (`malloc`/`new` vs locals)
 
@@ -211,10 +210,10 @@ bug". Needs I plus global consistency; the current implementation provides it
 by syntactic luck (single use, no loop) rather than by semantics. The
 reproducer no longer folds (the loop is optimized away before the alloca fold
 applies, nikic in the issue, Sep 2026), but the syntactic proxy is still in
-`foldAllocaCmp` (verified: `reproducers/ir/08`). The malloc analogue of the
+`foldAllocaCmp`. The malloc analogue of the
 same fold is gated off when the allocation escapes into another observer, and
 the fold keys off the `allockind` attribute rather than the libc name
-(verified: `reproducers/ir/20`; #54002's exact contradiction is therefore not
+(#54002's exact contradiction is therefore not
 constructible in this checkout).
 
 ### 5.2.4 Merging of `unnamed_addr` globals/functions
@@ -391,8 +390,8 @@ bugs. The minimum set:
    overlapping (#131927).
 5. Hoisting loads that must be `poison` into real loads (GVN PRE, #194940,
    #132952) — i.e. treating a dead load as a genuine read of the slot. Fixed
-   in this checkout (MDA treats the markers as clobbers; verified:
-   `reproducers/ir/21`), but the fix is about a pass discipline, not about the
+   in this checkout (MDA treats the markers as clobbers), but the fix is
+   about a pass discipline, not about the
    representation; a new design should not have to rely on every pass
    remembering it.
 6. Assuming that pointer values remain usable for `icmp`/`ptrtoint` after
@@ -401,11 +400,10 @@ bugs. The minimum set:
 7. Deciding address identity from observation sites ("if the program can
    tell") without a bounded, verifiable criterion (C1). The same failure shape
    exists without lifetime markers at all: dynamic allocas plus
-   `stacksave`/`stackrestore` (verified: `reproducers/ir/22`).
+   `stacksave`/`stackrestore`.
 8. Synthesizing markers syntactically in a way that later canonicalization
-   deletes (the tag proposal vs. empty-pair removal, `reproducers/ir/24`), or
-   that changes a slot between the first-use and the degenerate-marker regime
-   (`reproducers/ir/23`).
+   deletes (the tag proposal vs. empty-pair removal), or that changes a slot
+   between the first-use and the degenerate-marker regime.
 
 ## 5.10 Summary table
 

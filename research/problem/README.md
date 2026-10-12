@@ -81,8 +81,6 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
 | `06-history-and-proposals.md` | Timeline 2009→2026 of the design space, including rejected proposals and the reasons they were rejected. |
 | `07-open-questions.md` | Unresolved semantic questions and the explicit positions of the participants. |
 | `08-sources.md` | Index of every issue/PR/discussion read for this dossier, with one-line relevance notes and the coverage method/limits. |
-| `09-verification.md` | How the dossier was verified: quote/code audits, the 38-case reproducer suite, citation-graph traversal, adversarial review, and residual uncertainty. |
-| `reproducers/` | Executable verification: `run.sh` (38 behavioural cases), `audit.sh` (28 source claims), recorded golden outputs. |
 
 ## How this research was done
 
@@ -124,7 +122,3 @@ otherwise (`rust#` = `rust-lang/rust`, `UCG#` =
   history is not publicly archived; live `alive2.llvm.org` links were not
   re-run (they are cited as reported); GitHub PR review comments are not part
   of the raw dumps. See `08` §8.8 for the full list.
-- A verification round (October 2026) re-read all of the above, audited the
-  quotes and code anchors, ran a 36-case reproducer suite and two adversarial
-  reviews, and corrected several attributions and stale statuses; the results
-  are in `09-verification.md` and `reproducers/`.

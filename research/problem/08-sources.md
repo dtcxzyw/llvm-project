@@ -400,11 +400,10 @@ How the source graph was built:
   evidence that lives in review threads (e.g. pgrx#1514, parts of #149310
   and #143800) is quoted second-hand.
 - Discourse was searched for `45725` and title fragments (0 direct hits; the
-  issue is quoted by title/URL), and the digest is a curated subset: threads
-  83987, 88931, 89645 and 91675 were added in the verification round.
-- Miri's issue tracker was not part of the first round; four directly
-  relevant issues (#49, #552, #3487, #3450) were added in the verification
-  round.
+  issue is quoted by title/URL), and the digest is a curated subset that
+  also includes threads 83987, 88931, 89645 and 91675.
+- Miri's issue tracker: four directly relevant issues (#49, #552, #3487,
+  #3450) are covered above.
 - Rust Zulip is not publicly searchable; LLVM Discord history is not
   archived. Live `alive2.llvm.org` links are cited as reported (Alive2 is not
   built in this checkout).
