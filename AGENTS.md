@@ -14,6 +14,7 @@ Constraints:
 - Optimizer integration must not regress, including alias analysis; storage reuse must be reliably computable rather than depending on best-effort stack coloring.
 - Exception handling (landing pads) needs a defined interaction.
 - Hard budget: no sacrificing optimization results, compile time, or compatibility (existing IR, frontends, and backends; existing IR needs an upgrade path).
+- Semantic authority: `llubi` (the in-tree interpreter) defines the authoritative operational semantics for pointer, provenance, and lifetime behavior. Designs are validated against it, and `llubi` is extended where it is incomplete. Miri and Alive2 are not authoritative references.
 
 ## Project Constraints
 
