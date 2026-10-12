@@ -292,8 +292,8 @@ Implementation facts that matter for semantics:
 - **SimplifyCFG** speculates loads out of `lifetime.end` regions (#141892).
 - **JumpThreading** used to turn a lifetime operand into a PHI, which the
   verifier rejects after `#149310` (`#167733`); such pass-order bugs were
-  fixed by *dropping* the marker (`#160640` pattern) — verified fixed in this
-  checkout, as is the GVN operand rewrite to a different alloca (`#151785`).
+  fixed by *dropping* the marker (`#160640` pattern), as is the GVN operand
+  rewrite to a different alloca (`#151785`).
   The pattern remains the general escape hatch: passes that cannot preserve
   the operand shape simply delete the annotation.
 - **The inliner** adds marker pairs around inlined allocas that had no markers

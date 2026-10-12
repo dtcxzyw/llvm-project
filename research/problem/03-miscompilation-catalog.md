@@ -201,8 +201,8 @@ build the contradiction and could not, which is why the issue is "P-low"; but
 the pattern is the same semantic hole.
 Status: #34450 still open (reproducer accidentally optimized away by an
 unrelated change in clang 20); rust#130388 open, P-low, miscompile+unsound
-labels. Re-verified in this checkout: `test()` compiles to a direct tail call
-to `sink()` (the loop is proven to find the address), so the specific
+labels. In this checkout `test()` compiles to a direct tail call to `sink()`
+(the loop is proven to find the address), so the specific
 reproducer no longer folds to `unreachable`; the `foldAllocaCmp` syntactic
 proxy it relies on is still present.
 
@@ -531,7 +531,7 @@ runtime correctness models (GC frames).
   **#151785** (GVN turns a lifetime operand into a different alloca): after
   `#149310` restricted lifetimes to allocas, ordinary optimizations produced IR
   the verifier rejects; the resolutions are to *drop* or rewrite markers in
-  ad-hoc ways (both verified fixed in this checkout). This is the "escaped
+  ad-hoc ways (both fixed in this checkout). This is the "escaped
   marker" problem in its modern form.
 - **Dynamic allocas with `stacksave`/`stackrestore`** (`llvm-bugzilla-archive`
   family; acknowledged in the InstSimplify comment): two marker-free allocas
