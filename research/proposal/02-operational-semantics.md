@@ -513,16 +513,16 @@ with group operands on the objects it commits. Algorithm (deterministic):
    with committed members) — this cannot merge two different existing groups,
    because a component with members of two different groups cannot exist (rule
    4c makes no edge across groups).
+6. Rewrite the uncommitted objects' group operands. Objects in singleton
+   components may be left uncommitted or given fresh groups (equivalent for
+   folds; a fresh group additionally separates them from later uncommitted
+   objects).
 
 Note that step 4(a) materializes every `MayCollide` pair as *different groups*
 even though M1 would already keep the layout from co-locating them. That
 materialization is what makes a fold on a may-colliding pair stable: the
 group difference survives any later range change (`#131927`, `#169361`), and it
 costs nothing because the layout had to separate the pair anyway.
-6. Rewrite the uncommitted objects' group operands. Objects in singleton
-   components may be left uncommitted or given fresh groups (equivalent for
-   folds; a fresh group additionally separates them from later uncommitted
-   objects).
 
 `frame-commit` is idempotent, monotone, and cheap: one `MayCollide` computation
 plus a greedy colouring. Its quality (how much storage sharing it finds) is a

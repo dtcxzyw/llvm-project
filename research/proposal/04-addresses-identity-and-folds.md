@@ -172,7 +172,7 @@ Notation: "F#" refers to the fold matrix, "M#" to placement validity.
 | Class / item | Mechanism under AGS |
 | --- | --- |
 | **A1 `#45725`** | `@compare` and the direct `icmp` read the same `Π`; the direct `icmp` folds only if the commit separated the objects, and then M2 makes `@compare` return `false` as well. The mixed `f(true); f(false)` output is impossible. *(Verified today: the mixed output still occurs; AGS removes both the fold-on-uncommitted and the co-location inconsistency.)* |
-| **A2 rust#107975** | Two scoped arrays: the commit may merge them (both uncommitted → no fold, one placement ⇒ integer and pointer observations agree) or separate them (fold false; integer difference nonzero). Never mixed. |
+| **A2 rust#107975** | Two scoped arrays: the commit merges them by default (no `MayCollide`, no frontend request) → no fold; one placement ⇒ integer and pointer observations agree. A frontend/opt-in separation would fold the comparison to `false` and force the placement to match. Never mixed. |
 | **A3/A4/A5 `#43687`, C11 arithmetic, memcmp** | One placement: `u==v`, `u-v`, `!=`, memcmp and the pointer comparison all agree. The integer values are never folded against each other by "alloca identity"; only F3/F4 folds exist and they imply the integer relation. |
 | **A6 `#60696`** | `ptrtoint` values are `addr`; the re-fused pointer comparison follows F1–F10; equivalently the integer comparison. No divergence. |
 | **A7 `#34450`, rust#130388, `#54002`** | The "unescaped alloca vs arbitrary pointer" fold is not performed (F9): the address may legitimately be one of the enumerated values. The scanning loop runs and finds the real address. (This is a deliberate loss; see `08`.) |
