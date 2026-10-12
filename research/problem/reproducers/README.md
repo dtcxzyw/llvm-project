@@ -5,7 +5,7 @@ local LLVM checkout. It has three parts:
 
 | File | What it does |
 | --- | --- |
-| `run.sh` | Runs 37 behavioural cases (`ir/`, `c/`, `cpp/`) with `opt`, `llc`, `lli` and `clang` and asserts the documented behaviour. |
+| `run.sh` | Runs 38 behavioural cases (`ir/`, `c/`, `cpp/`) with `opt`, `llc`, `lli` and `clang` and asserts the documented behaviour. |
 | `audit.sh` | Checks 28 structural statements about the implementation against the source tree (file paths, comments, defaults, conditions). |
 | `golden-run.txt`, `golden-audit.txt` | Recorded output of both scripts on the checkout this dossier describes (LLVM 24.0.0git, October 2026). |
 
@@ -56,6 +56,7 @@ $ ./audit.sh              # defaults to /llvm (monorepo root)
 | `c/a5-memcmp.c` | The address bytes compare equal (`memcmp == 0` is true); the 2019 report had this comparison folded to false, it is consistent now. |
 | `c/goto-over-scope.c` | Clang suppresses lifetime markers for variables bypassed by `goto` (PR28267); the inlined copy in `main` has markers. Inlining changes the marker structure of the same source variable. |
 | `cpp/self-assignment.cpp` | The 7zip-style `&s == this` check is folded away in the optimized pipeline. |
+| `cpp/self-assignment-escaped.cpp` | The measured shape: both allocas captured and both marked, yet the check is folded (only the unconditional InstSimplify assumption can do that). |
 | `cpp/temporaries.cpp` | C++ temporary argument copies produce a 32 KiB frame and get no lifetime markers. |
 | `cpp/coroutine.cpp` | Coroutine frame selection input; compiles to show marker-based placement can be inspected. |
 

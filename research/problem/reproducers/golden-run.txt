@@ -1,4 +1,4 @@
-# Recorded run: 2026-10-12T04:29:19Z on 80d83b9b810f
+# Recorded run: 2026-10-12T04:30:30Z on 427d8b098a75
 
 == tools: LLVM (http://llvm.org/): ==
 PASS: 01 two observations disagree in block A
@@ -39,8 +39,9 @@ PASS: C-A4 -O0 is consistent
 NOTE: C-A5 memcmp output: A=0 B=1
 PASS: C-goto: f has no markers, inlined main copy does
 NOTE: C++ self-assignment: pointer comparison folded away
+PASS: C++ escaped+marked self-assignment check is folded
 PASS: C++ temporaries: 32 KiB frame without markers
 
-== summary: 37 passed, 0 failed ==
+== summary: 38 passed, 0 failed ==
   note: C-A5 memcmp output: A=0 B=1
   note: C++ self-assignment: pointer comparison folded away

@@ -52,7 +52,7 @@ fails, so the dossier's code anchors are testable rather than prose.
 
 ## V3. Executable behaviour suite (`reproducers/run.sh`)
 
-37 cases, all passing, covering every class in `03`:
+38 cases, all passing, covering every class in `03`:
 
 | Group | Cases | Key results |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ fails, so the dossier's code anchors are testable rather than prose.
 | Other objects | 19–20 | `byval`/alloca folds; malloc fold keyed off `allockind`, suppressed by capture |
 | Fixed items | 21 | GVN no longer hoists above `lifetime.start` |
 | New findings | 22–25 | dynamic allocas + `stackrestore` are unsound without lifetimes; the inliner synthesizes one start and one end per exit; tmiasko's tags only work through the degenerate-slot switch and are deleted by InstCombine; marker-free allocas are never reused at all |
-| C/C++ | a3, a4, a5, goto, temporaries, self-assign | equal addresses with folded unequal comparison; C11 integer contradiction; memcmp now consistent; clang suppresses markers for `goto`-bypassed declarations; 32 KiB C++ temporary frame without markers; self-assignment comparison folded away |
+| C/C++ | a3, a4, a5, goto, temporaries, self-assign | equal addresses with folded unequal comparison; C11 integer contradiction; memcmp now consistent; clang suppresses markers for `goto`-bypassed declarations; 32 KiB C++ temporary frame without markers; the 7zip-shape self-assignment check is folded even though both allocas are captured and marked |
 
 Each case's assertion is a statement about *current* behaviour, not a wish:
 the suite is a tripwire for the semantic churn documented in `06`.

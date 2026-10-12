@@ -165,6 +165,13 @@ regression. This optimization needs *both*:
 - an identity guarantee (two live objects differ), and
 - a way to know that `&s` cannot equal `this` even though both escaped.
 
+Verified shape (`reproducers/cpp/self-assignment-escaped.cpp`): both objects
+are allocas, both addresses are captured through an opaque call, both carry
+`lifetime.start/end` markers, and the self-assignment comparison is still gone
+from the optimized IR. Only the unconditional InstSimplify assumption can
+account for that (`foldAllocaCmp` refuses captured allocas), so this is the
+exact optimization that a replacement has to justify.
+
 ### 5.2.2 Heap/stack disjointness (`malloc`/`new` vs locals)
 
 ```cpp

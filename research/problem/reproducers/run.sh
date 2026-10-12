@@ -217,6 +217,13 @@ else
   note "C++ self-assignment: pointer comparison folded away"
 fi
 
+# The real 7zip shape: both allocas escaped AND marked, yet the check is gone.
+expect_bash "C++ escaped+marked self-assignment check is folded" \
+  "$CLANG -O2 -S -emit-llvm -o $TMP/selfesc.ll $CPP/self-assignment-escaped.cpp && \
+   sed -n '/both_escaped/,/^}/p' $TMP/selfesc.ll > $TMP/selfesc_body.ll && \
+   grep -q 'llvm.lifetime.start' $TMP/selfesc_body.ll && \
+   ! grep -q 'icmp eq ptr' $TMP/selfesc_body.ll"
+
 expect_bash "C++ temporaries: 32 KiB frame without markers" \
   "$CLANG -O2 -S -o $TMP/temp.s $CPP/temporaries.cpp 2>/dev/null && \
    grep -qE 'subq[[:space:]]+\\\$32768, %rsp' $TMP/temp.s && \

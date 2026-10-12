@@ -202,14 +202,19 @@ same comparison".
    executes.
 
 6. **No pass-local fix exists.** Restricting the fold to "overlapping
-   lifetimes" requires reasoning about dynamic liveness under optimization;
-   Ralf Jung's counterexample in rust#107975 shows the criterion is unstable
-   (a fold can be justified under the current IR, then the lifetime markers
-   change meaning as a result of other optimizations, then coloring reuses the
-   storage). Disabling coloring loses stack size and breaks the purpose of the
-   markers; disabling the fold loses real optimizations measured in
-   llvm-test-suite (see §1.4) and still leaves the stack coloring / pointer
-   comparison inconsistency for the remaining (non-folded) comparisons.
+   lifetimes" requires reasoning about dynamic, path-dependent liveness; two
+   examples in rust#107975 (2023-02-22) show that the criterion is neither
+   decidable with a simple check nor stable under optimization: Ralf Jung's
+   `if (C) { ... } else { ... }` program has the overlapping/non-overlapping
+   relation differ per path, so a fold would have to prove which branch was
+   taken; nikic's empty-pair sequence shows that even "both live at the
+   comparison point" can be consumed by a later optimization — after the fold
+   is justified, InstCombine removes the then-empty `start(B); end(B)` pair,
+   the lifetimes become disjoint, and the storage may legally be reused.
+   Disabling coloring loses stack size and breaks the purpose of the markers;
+   disabling the fold loses real optimizations measured in llvm-test-suite
+   (see §1.4) and still leaves the stack coloring / pointer comparison
+   inconsistency for the remaining (non-folded) comparisons.
 
 ## 1.4 Why the "obvious" fixes do not work
 
@@ -228,19 +233,23 @@ because it is the strongest evidence that the problem is genuinely hard.
   not possible to infer the attribute from the function body due to potential
   derefinement of `linkonce_odr` linkage."
 
-- **"Just make the fold lifetime-aware."** The instability counterexample is
-  **Ralf Jung's** (rust#107975, 2023-02-22; not nikic's and not in #45725):
-  `if (C) { start(A); end(A); start(B); end(B); } else { start(A); start(B);
-  end(A); end(B); } A == B` — dead-code elimination on `C` can convert
-  overlapping lifetimes into non-overlapping ones *after* the fold has been
-  justified, so the fold's precondition is not stable under optimization.
-  **nikic's own counterexample** (same thread, later the same day) is the
-  empty-pair sequence: a comparison that is valid under "both live" becomes
-  invalid once InstCombine removes the now-empty `start(B); end(B)` pair,
-  because the two lifetimes become disjoint and may then share storage. Both
-  sequences are executable in this checkout: `reproducers/ir/10` deletes the
-  only overlapping path through `llvm.assume`, `reproducers/ir/09` deletes the
-  overlapping prefix pair.
+- **"Just make the fold lifetime-aware."** **Ralf Jung's** path-dependence
+  example (rust#107975, 2023-02-22; not nikic's and not in #45725):
+
+  ```llvm
+  if (C) { start(A); end(A); start(B); end(B); } else { start(A); start(B); end(A); end(B); }
+  A == B
+  ```
+
+  the two allocations are simultaneously live only on the second path, so a
+  fold would have to prove which path was taken before the comparison.
+  **nikic's own counterexample** (same thread, later the same day) shows the
+  criterion is also unstable: a comparison justified while `A` and `B` are
+  both live becomes invalid once InstCombine removes the now-empty
+  `start(B); end(B)` pair, because the lifetimes become disjoint and may then
+  share storage. Both sequences are executable in this checkout:
+  `reproducers/ir/10` deletes the only overlapping path through
+  `llvm.assume`, `reproducers/ir/09` deletes the overlapping prefix pair.
 
 - **"Fold only when neither alloca has lifetime markers."** This keeps more
   optimization than removing the fold (C++ locals usually have markers, so
