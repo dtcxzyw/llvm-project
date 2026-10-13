@@ -78,6 +78,47 @@ Two kinds of `frame.separate` instructions:
 
 Constraints are part of the program text; no step changes them.
 
+### 2.2.4 Object resolution
+
+Every static rule that talks about "the object a pointer comes from" uses one
+syntactic function, defined here and nowhere else:
+
+```
+resolve(p) -> { (o, off), ... } | unknown
+  p is an object declaration (alloca / structured.alloca / parallel_alloca
+    lane)                                  -> { (o, 0) }
+  p is the result of frame.range(o)        -> { (o, 0) }
+  p is a bitcast of p'                     -> resolve(p')
+  p is a getelementptr / llvm.ptradd of p' with a constant offset k
+                                           -> { (o, off+k) | (o,off) ∈ resolve(p') }
+  p is a phi/select whose every incoming operand resolves
+                                           -> the union of the incoming (o,off)
+  otherwise                                -> unknown
+```
+
+It walks SSA def-use chains through casts, constant GEPs, `ptradd` and
+phi/select only, never through memory or calls, so it is O(chain) and local.
+
+*Unique resolution* means the set has exactly one element. The rules that need
+an object identity (verifier V1/V3, constraint operands, the layout, the
+constraint-canonicalization pass) require **unique** resolution. Folds may use
+non-unique resolution if **every** resolved pair agrees: the per-arm rule of
+`04` §4.1/F12 — an arm is a pair of resolved elements, one from each side, and
+the fold happens only when all arms give the same answer (inserting one
+constraint or offset observation per arm that needs one). A fold that would
+need two different answers does not happen. `unknown` resolution (a load, a
+call, `inttoptr`, a masked `ptrmask`, an unresolved arm of a phi/select) makes a
+pointer "foreign" for the fold rules (F9) — it is still a perfectly valid
+access handle at run time.
+
+`poison` is not a resolution: an operand that is `poison` makes the consuming
+comparison `poison` (shared model) and is not folded.
+
+The resolution deliberately does not include `ptrmask` (unless the mask is
+`-1`), `inttoptr`, loads, calls or `freeze`; a pass that wants to fold through
+such a chain must first materialize the pointer with an equivalent shape, or
+decline. This is what keeps the verifier and the folds free of alias analysis.
+
 ## 2.3 Step rules
 
 ### R-ENTRY
@@ -95,12 +136,14 @@ instruction binds `%o` to the object value. (Dynamic allocas are R-DYNALLOCA.)
 
 `%r = call ptr @llvm.frame.range(ptr %o)`:
 
-1. if `λ(site) ≠ none`, or if another range site of the **same object** has a live
+1. if `%o` is `poison`: the result is `poison`; no token is created and no
+   bytes are reset;
+2. if `λ(site) ≠ none`, or if another range site of the **same object** has a live
    instance → **UB** (a range site cannot be re-entered, and one object cannot
    have two concurrent live ranges; V4/V4b reject both statically);
-2. fresh token `ι`; `λ(site) := ι`;
-3. reset `μ` on the object's bytes to `undef` (the kill point for DSE);
-4. bind `%r` to `Ptr(⟨f,o,ι,0⟩, Π(o).lo)`.
+3. fresh token `ι`; `λ(site) := ι`;
+4. reset `μ` on the object's bytes to `undef` (the kill point for DSE);
+5. bind `%r` to `Ptr(⟨f,o,ι,0⟩, Π(o).lo)`.
 
 Each execution creates a fresh token, so loop iterations get distinct
 provenance.
@@ -121,15 +164,20 @@ placement chosen at R-ENTRY already satisfies M2.
 
 `%p = Ptr(⟨inv,o,ι?,off⟩, a)`; extents are the whole object (0 ≤ off < size):
 
-- `ι ≠ none`: admitted iff `λ(site(ι)) = ι`;
+- `ι ≠ none`: admitted iff the owning activation's λ (the λ of `inv`) maps
+  `site(ι)` to `ι`. `%p` may be a phi/select of several instances of the same
+  site (ops get a path-specific token) or of instances of different sites of
+  one object as long as V4b holds at run time;
 - `ι = none` and `o` has no range sites: the implicit whole-function range is
   live; admitted;
 - `ι = none` and `o` has range sites: **not admitted** (address-only pointer);
-- wildcard (`inttoptr`): resolved against `ξ` (some recorded token must be live).
+- wildcard (`inttoptr`): resolved against `ξ` (some recorded token must be live
+  in its owning activation).
 
 Admitted → load returns the bytes (unwritten: `undef`); store writes.
 Not admitted → **load: poison; store/atomic: UB**. Out-of-object accesses are
-the shared model's rules.
+the shared model's rules. Atomics use the same admission test; the address does
+not change, so no new atomicity rule is needed.
 
 ### R-GEP
 
@@ -158,7 +206,12 @@ grants no access to a later range.
 ### R-ICMP
 
 Compares `addr` values as integers (`ptrtoaddr` semantics). Nothing else is
-consulted.
+consulted. In particular two pointers of **one object** compare by their
+constant offsets whatever their instance states are: a stale range value and a
+fresh one of the same object at the same offset compare `eq` (`true`), and
+`inttoptr(ptrtoint(old))` still cannot *access* the new bytes — freshness is an
+access property, not an address property. Two instances at different offsets of
+one object compare `ne` (one contiguous extent).
 
 ### R-COPY
 
@@ -191,6 +244,28 @@ accesses are admitted while the caller's instance is live.
 - Dynamic allocas (non-entry, VLAs, `stacksave`/`stackrestore`): today's
   semantics, unchanged; never constrained, never folded.
 
+### 2.3.1 The remaining value and instruction forms
+
+Everything not listed as a step rule is either a value form of the shared model
+or out of scope; the assignment below is complete for the middle end:
+
+| Form | ESC rule |
+| --- | --- |
+| `freeze` | a pointer that was not `poison` passes through with its `⟨inv,o,ι,off⟩`; `freeze` of a `poison` pointer yields some fixed pointer value (shared model), and so does `freeze` of a `poison` range value. Does not admit or kill an instance. |
+| `select`/`phi` of pointers | ordinary SSA: each incoming value keeps its own `⟨inv,o,ι,off⟩`; a use resolves the instance on its path. Access validity is per-path; `frame.end`'s operand is restricted to the direct `frame.range` result (V3), so no ambiguity arises there. |
+| `bitcast` (same AS) | identity on `⟨inv,o,ι,off⟩`. |
+| `addrspacecast` | out of the stack model: the result is a foreign (unresolvable) pointer; accesses use the shared model's non-integral/AS rules. |
+| `ptrtoint`/`ptrtoaddr`/`inttoptr`/`ptrmask` | shared model; `ξ` rules of R-PTRTOINT/R-INTTOPTR; `ptrmask` with a mask other than `-1` loses resolution (the result is foreign). |
+| `atomicrmw`/`cmpxchg`/atomic load/store | accesses with the same admission test as R-LOAD/R-STORE; atomicity and ordering are the shared model's. |
+| vector of pointers (`<N x ptr>`) | supported as values; `icmp` of vectors is compared lane-wise on `addr`; object-to-object *folds* are not performed for vector comparisons (no constraint form per lane), so a vector comparison of distinct objects stays unfolded. |
+| `memcpy`/`memmove`/`memset`/`memcmp`/`bcmp` | byte-wise accesses (R-COPY); pointers must resolve (or be foreign as the shared model allows). |
+| `llvm.assume` | an ordinary use; `assume(false)` is UB as in the shared model. It may keep a comparison observable, which is exactly why folds write constraints. |
+| coroutine intrinsics (`coro.suspend`, `coro.begin`, …) | R-SUSPEND; the activation state (`Π, λ, μ, ξ`) is preserved. |
+| `va_arg`/`vastart`/`vaend` | shared model, out of the stack model. |
+| `indirectbr`/`callbr` | CFG forms; they add successors to the may-live dataflow exactly like `br` (all listed targets). |
+| `gc.statepoint`/GC intrinsics, `inalloca`, `swifterror`, MSVC EH | out of scope, shared model as today. |
+| inline asm | an opaque call for our purposes: it is an access-capturing use, never folded across. |
+
 ## 2.4 UB, poison, defined
 
 | Situation | Result |
@@ -202,6 +277,8 @@ accesses are admitted while the caller's instance is live.
 | access through the implicit range of a range-free object | defined |
 | `gep`/`ptrtoint`/`ptrtoaddr`/`icmp`/`select`/`bitcast` on any value | defined; the placement's address |
 | `frame.end` on a dead/foreign range | no-op |
+| `frame.range(poison)` | the result is `poison`; nothing is opened, no bytes reset |
+| comparing two pointers of one object | constant offsets decide; instance state is irrelevant |
 | range re-entry, or a range of the same object opened while another is live | UB (V4/V4b reject first) |
 | wildcard access without a live admitting exposure | UB |
 | two observations of one address relation in one execution | identical (one `Π`) |
@@ -237,11 +314,15 @@ comparison with a constant iff one of:
    existing in-bounds offset/size side conditions (`computePointerICmp`);
 3. cross-storage-class against a **permanent** class (globals, live heap
    allocations with allocation-disjointness, dynamic allocas): `false`.
-   Argument storage (`byval`, `dereferenceable`) is deliberately excluded: a
-   later inlining turns it into a frame object, the justification would vanish
-   with no trace, and no constraint can name a foreign pointer. After inlining
-   the same comparison is an object-vs-object case and folds by rule 2 with its
-   own constraint;
+   Foreign storage (`byval`/`sret`/plain arguments) is deliberately excluded
+   even though the source relation is genuinely true: a constraint cannot name
+   a foreign pointer (V1 requires object-derived operands), so the fold would
+   have no justification that survives inlining. The *relation* is still
+   enforced — different live activations are disjoint (M3), and after inlining
+   the byval storage is live across the whole inlined region, so M1 separates
+   it from every live callee object (`02` §2.6.6) — only the constant is
+   deferred to the point where both sides are objects of one function
+   (F3/F6);
 4. either operand `null`: existing rules.
 
 **Mutating** (only passes that may modify IR): if `MayOverlap(o1,o2)` — i.e.,
@@ -313,6 +394,21 @@ them. `-verify-frame-shrink` re-checks the condition in debug builds.
   constraint and the object stay. A constraint-free object whose value is unused
   is deleted with its ranges.
 
+**Why the preconditions are sound.** Splits and merges *create* objects, and
+the target machine quantifies over more placements of those objects than the
+source had. The precondition "no surviving observation" removes the only
+channel through which the extra freedom could be seen: with no `icmp`/
+`ptrtoint`/`ptrtoaddr`/capture/constraint, no surviving instruction can compare
+the pieces' addresses, and byte accesses see the same bytes through the pieces'
+ranges as through the original's. A later pass cannot reintroduce an observation
+"out of nothing": the only way a new comparison of existing pointers appears is
+by decomposition of an existing comparison (`icmp (select c,a,b), x` becomes
+`c ? icmp a,x : icmp b,x`), and the existing comparison is itself an observation
+that blocked the split; the inliner's constraint insertion (2.6.6) is the only
+other writer of address facts and fires only for address-observed pairs. This is
+the same argument as shrink condition 2 (2.6.3), and it is why both
+preconditions mention `frame.separate` operands explicitly.
+
 ### 2.6.5 Constraints are permanent
 
 Constraints may be added (by folds, by the inliner, by frontends) and are never
@@ -340,8 +436,30 @@ inlining both are in one frame, so:
 - when the inliner materializes a range for a cloned object that had none, it
   must rewrite that object's accesses to the new range value (or leave the
   implicit whole-function range); otherwise defined accesses become poison/UB;
+- when the inliner materializes `byval` storage (or an `sret` return slot)
+  as a caller object, it gives that object a range covering the inlined call
+  region (or leaves the implicit range). This is what keeps the source's
+  `&byval_arg != &callee_local` relation: in the source it is M3 (different
+  live activations); after inlining the byval storage is live for the whole
+  inlined region and the callee locals live inside it, so the pair is
+  `MayOverlap` and M1 enforces the same inequality structurally;
 - ranges live at a return get an `end` on each exit path; if an end cannot be
   inserted (critical edges, `musttail`), the range stays live (a widening).
+
+Insertion details:
+
+- constraints are inserted in the entry block of the merged function; any
+  position is semantically equivalent (they have no positional semantics), the
+  entry block is canonical and avoids EH edges and `musttail` constraints;
+- `MayOverlap` is computed **before** the insertion; adding a constraint does
+  not change `MayOverlap` (it depends on ranges only), so no analysis
+  invalidation is needed and the inliner never has to re-query;
+- cloned constraints keep their operands' *unique* resolution (2.2.4) after
+  substitution; a constraint whose operand would become a `phi` of different
+  objects must be rewritten to the resolved object or the transformation
+  declined. Duplicate constraints (same resolved pair) are deduplicated;
+- the inliner never merges two objects into one while a constraint names either
+  of them; a merge that would leave a constraint unsatisfiable declines.
 
 *Why:* the source program's cross-frame inequality is a behaviour; without the
 constraint the layout could co-locate the pair and a comparison could change

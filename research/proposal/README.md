@@ -33,7 +33,7 @@ Two principles follow, and they are the whole design:
   That is the *only* piece of state a fold can create, it is visible in the IR,
   and it is exactly as big as the optimization that consumed it.
 
-## 1. The model in twelve lines
+## 1. The model in outline
 
 1. **Object** — `alloca` (entry block, constant size) with an optional monotone
    `distinct` flag. Owns the storage and the address identity. No group operand.
@@ -59,9 +59,9 @@ Two principles follow, and they are the whole design:
    observation. Nothing else folds.
 8. **Stability is trivial**: constraints are permanent instructions; later
    canonicalization, range shrinking, dead-code deletion, or inlining cannot
-   remove them. Shrinking a range of an *address-observed* object is allowed
-   only if the pass materializes the separations surviving observations rely on
-   (`02` §2.6.3).
+   remove them. Shrinking a range of an *address-observed* object is not
+   allowed at all (`02` §2.6.3); unobserved objects shrink under the
+   no-access proof.
 9. **Reuse** is the layout: merge objects whose ranges cannot be simultaneously
    live, subject to M1/M2. Deterministic, recomputed from the final IR.
 10. **Shrinking** needs the no-access proof (for accesses) and is allowed only
@@ -73,6 +73,16 @@ Two principles follow, and they are the whole design:
     scopes; folding passes declare commitments; the layout decides reuse.
 12. **Inlining** clones objects, ranges and constraints, and inserts constraints
     for cross-frame comparisons that would otherwise become co-locatable.
+13. **Resolution** — which object a pointer derives from is decided by one
+    syntactic helper (`02` §2.2.4: casts, constant GEPs/`ptradd`, `phi`/
+    `select`); unresolvable operands never fold, constraint operands must
+    resolve uniquely, and `phi`/`select` arms fold only if all agree.
+14. **Memory effects are fixed** (`06` §6.3.1): `frame.range`/`frame.end` are
+    argument-memory clobbers of the object, `frame.separate` is an
+    `assume`-shaped no-effect call that DCE keeps; the limited set of analyses
+    that need object-extent precision is enumerated with its ports. The upgrade
+    runs automatically (`07` §7.1); legacy mode keeps today's semantics and is
+    a compatibility window only.
 
 ## 2. Why this is the frontend-facing minimum
 
@@ -177,6 +187,13 @@ Verified first-hand in this checkout (`build/bin/{clang,opt,llc,lli}`):
   comparison eliminated at `-O2`.
 - `captures(address)` and `ptrtoaddr` exist in this checkout, the analysis
   surface used for the optional precision knobs.
+- **Frame corpus** (646 functions, 14 clang `-O2` modules, this checkout):
+  ESC as written gives **+0.54 %** object-frame bytes vs today's
+  `StackColoring`; with the `frame-upgrade` use-region synthesis for
+  marker-free unobserved objects it gives **−2.7 %** (`05` §5.7).
+- **The `frame.*` consumer surface** was audited exhaustively: 168 lifetime
+  special-cases in 68 files, with the attribute set and the port list fixed in
+  `06` §6.3.1 (full table: `work/review/frame-memory-effects.md`).
 
 ## 6. Document map
 

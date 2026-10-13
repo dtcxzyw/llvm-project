@@ -3,66 +3,99 @@
 ## 4.1 The address algebra
 
 For a pointer `P = Ptr(⟨inv, o, ι?, off⟩, a)` of the current activation,
-`addr(P) = Π(o).lo + off`. The facts an optimizer may use:
+`addr(P) = Π(o).lo + off`. The facts an optimizer may use, per resolved pair
+(`resolve`, `02` §2.2.4):
 
-1. **Same value / same constant offset** (including `gep(o,0)`, `bitcast`):
-   equal. `icmp eq` → `true`.
+1. **Same value / same constant offset** (including `gep(o,0)`, `bitcast`,
+   `frame.range(o)` vs `o`): equal. `icmp eq` → `true`, `icmp ne` → `false`.
 2. **Same object, different constant offsets**: different (one contiguous
-   extent). Foldable, but the fold must record the relation with a
-   `frame.separate` constraint (it is the observation that later blocks
-   independent splits, 2.6.4).
+   extent). `eq`/`ne` and the relational predicates are foldable by offsets —
+   and the fold must record the relation with a `frame.separate` constraint
+   (the offset observation; it is what later blocks independent splits,
+   2.6.4). Instance state (live, dead, stale) does not matter: addresses of one
+   object are compare-by-offset regardless.
 3. **A `frame.separate` constraint covers the pair**: different in every valid
-   placement. `icmp eq` → `false` under the in-bounds side conditions.
+   placement. `icmp eq` → `false` under the in-bounds side conditions,
+   `icmp ne` → `true`; the relational predicates do not fold (the constraint
+   says nothing about order).
 4. **`distinct(o)`**: `o` differs from every other object. Same fold.
 5. **Cross storage class against a permanent class** (globals, live heap
    allocations with allocation-disjointness, dynamic allocas): different (M3 and
-   the shared allocation rules). Argument storage (`byval`, `dereferenceable`)
-   is *not* folded here: inlining turns it into a frame object with no trace
-   (2.6.1 rule 3).
+   the shared allocation rules); `eq`/`ne` fold; order does not.
 6. **`MayOverlap(o1,o2)`**: different in every valid placement (M1). A
    *mutating* fold may convert this into fact 3 and fold; a read-only query may
    not fold on it (the overlap could disappear later; the constraint makes it
    permanent).
 7. **Otherwise**: no fact; the placement decides, consistently for the
-   execution. No fold.
+   execution. No fold (`eq`, `ne`, relational).
 8. **Zero-size objects**: no fact ("may not be unique").
-9. **Wildcards (`inttoptr`)** and dynamic allocas: no fold.
-10. **Cross-frame (live)** pointers: different frames are disjoint (M3), but a
-    comparison involving a dead frame is the shared model's business.
+9. **Wildcards (`inttoptr`, `ptrmask` with a mask ≠ `-1`, loads, calls) and
+   dynamic allocas**: no fold. `poison`/`undef` operands: the comparison is
+   `poison`; nothing folds and no constraint is written.
+10. **Foreign vs local (`arg`, `byval`/`sret` storage, unknown)**: no fold. A
+    live parameter's storage is in another activation (M3) and genuinely
+    differs while live, but the pointer may also be dangling (a dead
+    activation's frame may be reused by the current one), so the static fact
+    is not available. `byval`/`sret` storage is *live for the call*: the
+    source relation `&byval_arg != &local` is still enforced (M3, and M1 after
+    inlining, `02` §2.6.6) — only the constant fold is deferred to inlining,
+    where the two sides are objects of one function (F3/F6).
 
 The side conditions of 3–6 are the existing `computePointerICmp` ones: known
 non-zero sizes, constant offsets, and a distance smaller than the object size
 (so one-past-the-end and adjacency cases are not folded).
 
+**Multiple resolutions.** When an operand is a `phi`/`select` whose arms resolve
+to several pairs, the fold is performed only if **every** pair gives the same
+answer: all-equal → `true` (F1), all covered by constraints/`distinct`/
+permanent classes → `false` (F3–F5), all `MayOverlap` → each pair gets its own
+inserted constraint and the result is `false` (F6), all same-object different
+offsets → one offset observation per pair and the result by offsets (F2). Mixed
+answers (one arm equal, another not) → no fold: the comparison is genuinely
+path-dependent.
+
+**Illegal operand shapes never reach a fold:** `frame.end`'s operand is
+verifier-restricted (V3); the fold funnel of §4.6 only ever sees ordinary
+values and treats unresolvable ones as fact 9.
+
 ## 4.2 The fold matrix
 
 `p`, `q` are pointers, `o1`/`o2` the objects they derive from.
 
-| # | Case | `icmp eq` | Relational | Action | Stability |
-| --- | --- | --- | --- | --- | --- |
-| F1 | same value / same offset | `true` | by offsets | none | permanent |
-| F2 | same object, different constant offsets | `false` | by offsets | **insert `frame.separate(p,q)`** | permanent |
-| F3 | constraint covers the pair | `false` | no fold | none | permanent |
-| F4 | `distinct(o1)` or `distinct(o2)` | `false` | no fold | none | permanent (monotone) |
-| F5 | cross class against a permanent class (global / live heap / dynamic alloca) | `false` | no fold | none | permanent (M3 axiom) |
-| F5b | object vs `byval`/`dereferenceable` argument storage | no fold | no fold | deferred: after inlining it is F6/F3 with a real object | — |
-| F6 | `MayOverlap(o1,o2)` (no F3) | `false` | no fold | **mutating fold inserts `frame.separate`** | permanent |
-| F7 | otherwise (disjoint ranges, no constraint) | no fold | no fold | none | — |
-| F8 | zero-size | no fold | no fold | — | — |
-| F9 | wildcard (`inttoptr`) / unknown provenance | no fold | no fold | — | — |
-| F10 | `ptrtoint` comparisons | as F1–F9 after re-fusion | same | same | permanent |
+| # | Case | `icmp eq` | `icmp ne` | Relational | Action | Stability |
+| --- | --- | --- | --- | --- | --- | --- |
+| F1 | same value / same constant offset | `true` | `false` | by offsets | none | permanent |
+| F2 | same object, different constant offsets | `false` | `true` | by offsets | **insert `frame.separate(p,q)`** (offset observation) | permanent |
+| F3 | constraint covers the pair | `false` | `true` | no fold | none | permanent |
+| F4 | `distinct(o1)` or `distinct(o2)` | `false` | `true` | no fold | none | permanent (monotone) |
+| F5 | cross class against a permanent class (global / live heap / dynamic alloca) | `false` | `true` | no fold | none | permanent (M3 axiom) |
+| F5b | object vs foreign storage (`arg`, `byval`, `sret`, unknown) | no fold | no fold | no fold | deferred to inlining (F3/F6 with a real object); the source relation is still enforced by M3/M1 | — |
+| F6 | `MayOverlap(o1,o2)` (no F3) | `false` | `true` | no fold | **mutating fold inserts `frame.separate`** | permanent |
+| F7 | otherwise (disjoint ranges, no constraint) | no fold | no fold | no fold | none | — |
+| F8 | zero-size | no fold | no fold | no fold | — | — |
+| F9 | wildcard (`inttoptr`, masked `ptrmask`, load, call) / unknown provenance | no fold | no fold | no fold | — | — |
+| F10 | `ptrtoint` comparisons | as F1–F9 after re-fusion | same | same | same | permanent |
+| F11 | `poison`/`undef` operand | result `poison` | `poison` | `poison` | none | — |
+| F12 | multiple resolutions (`phi`/`select`) | fold only if **all** arms agree by F1–F6; insert one constraint/observation per arm that needs one | same | same | per arm | permanent |
+| F13 | vector of pointers | no fold across objects | no fold | no fold | lane-wise constant only if every lane agrees by F1 | — |
 
 Consequences:
 
 - **A fold is never performed without a permanent justification.** F1 is
-  arithmetic; F3/F4/F5 read existing facts; F2/F6 write the fact they need. No
+  arithmetic; F3–F5 read existing facts; F2/F6 write the fact they need. No
   fold depends on a revocable liveness relation.
 - **The project rule is the default**: folds to `false` happen exactly when the
   ranges may overlap (F6) or when a commitment already exists (F3/F4/F5) or for
   same-object offsets (F2). Disjoint-range pairs are not separated, are not
   folded, and may share.
 - **Relational comparisons are never folded across objects** (order is not
-  committed).
+  committed); same-object relational folds are arithmetic on one extent and
+  carry their offset observation exactly like F2.
+- **`ne` is not an afterthought**: every `eq`-to-`false` row folds `ne` to
+  `true`, and every "no fold" row applies to both.
+- **A fold that cannot name both objects does not fold** (V1, F9): no
+  constraint can be written for a foreign pointer, and a fold without a
+  constraint would be the `#169361` bug.
 
 ## 4.3 Stability lemmas
 
@@ -99,6 +132,20 @@ the split is blocked while the constraint exists.
 (2.6.6) adds constraints where inlining would otherwise make a forced
 inequality co-locatable. This is the only pass obligation that can be violated
 without an immediate local symptom, so it has a debug checker (§3.5).
+
+**L7 (splits and merges create no new observations).** An object may be split
+or merged only while address-unobserved. No transformation introduces a new
+comparison of existing pointers from nothing; the one way a comparison can be
+decomposed into a new one (`icmp` of a `select`) requires the original
+comparison, which is itself an observation and blocks the rewrite. Hence the
+target's larger placement freedom is unobservable (the full argument is in
+`02` §2.6.4).
+
+**L8 (constraint insertion is locally complete).** Inserting a constraint never
+changes `MayOverlap` (which reads ranges only), so the `MayOverlap` an emitter
+computed before the insertion stays valid for every later fold in the same pass
+run; no fixpoint or re-query is needed. `distinct` likewise depends only on the
+flag set.
 
 Together: *for every folded constant in the final program, M1/M2 of the final
 placements force it to hold.* The chain "fold → constraint" is explicit and
@@ -190,8 +237,9 @@ sites; the complete table is `work/review/fold-sites.md`):
   consumers; they get the same two-mode treatment (analysis: decline;
   transformations: commit).
 - **Cross-class folds** (`isAllocDisjoint`/`isAllocLikeFn`) are kept only for
-  the permanent classes (F5) and follow the shared model for heap;
-  `byval`/`dereferenceable` argument folds are dropped (F5b).
+  the permanent classes (F5) and follow the shared model for heap; foreign
+  argument storage (`byval`, `sret`, plain arguments) declines (F5b) and the
+  relation is enforced by M3/M1 instead of a constant.
 - **Integer re-fusion** (A6) is legal and consistent, because both sides read
   the same constraints and placement; a re-fusing pass must go through the same
   emitter when it concludes a constant.
@@ -200,11 +248,39 @@ This makes the discipline structural (the emitter is the only place that can
 return a constant for a stack-object pair) instead of a per-pass memory
 obligation; the instrumented `-verify-frame-folds` (`03` §3.5) checks it.
 
+**The `MayOverlap` oracle.** The emitter's oracle is a function analysis
+(`FrameOverlapAnalysis`) with one job: run the may-live bit dataflow of `02`
+§2.2.2 once over the current CFG and answer `MayOverlap(o1,o2)` and the
+per-site `Live` bits from its fixed point. It is cached in the
+`FunctionAnalysisManager` and invalidated on CFG or range changes; constraint
+insertion does not invalidate it (L8). It serves the folds, the inliner's skip
+test (`02` §2.6.6), the shrink/split preconditions, and the layout, so the
+relation has exactly one implementation. The analysis is linear and needs no
+alias information.
+
+**Where constraints are inserted.** The emitter inserts at the anchor carried
+by the query (the fold site); a later constraint-canonicalization run moves
+everything to the entry block and dedups by resolved pair. Both positions are
+equivalent (`frame.separate` has no positional semantics, V1), and inserting
+at the fold site keeps the transform local and testable.
+
+**Resolution in the funnel.** `haveNonOverlappingStorage` and the other
+per-pointer helpers gain the shared `resolve` helper (`02` §2.2.4) instead of
+`dyn_cast<AllocaInst>` chains; operands that do not uniquely resolve are
+treated as foreign (F9/F5b) or, for `phi`/`select`, expanded per arm with the
+all-arms-agree rule (F12). This is a mechanical replacement at the ~70 call
+sites inventoried in `work/review/fold-sites.md`; the second-mode decision
+(read-only vs mutating) is carried by the query, not per site.
+
 - `haveNonOverlappingStorage`: the lifetime-blind alloca-alloca case is replaced
   by F3/F6 (constraint or `MayOverlap` + constraint); the cross-class cases by
-  F5.
+  F5; foreign operands (F5b) decline.
 - `foldAllocaCmp`: its sound half is F6; its "unescaped alloca vs arbitrary
   value" half is dropped (F9).
 - `computePointerICmp` offset/size logic: kept as the side conditions.
 - `isAllocDisjoint`/`isAllocLikeFn`: kept for the shared-model cross-class
   facts; `#54002` stays a heap-side consistency issue.
+- the `icmp (select c,a,b), x` decomposition and similar InstCombine
+  canonicalizations produce comparisons that go through the same funnel, so
+  the F12 rule is enforced in one place (and the source comparison was an
+  observation anyway, L7).

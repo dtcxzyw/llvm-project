@@ -32,20 +32,29 @@ call void @llvm.frame.separate(ptr %a, ptr %b)   ; addr(a) != addr(b), always
 
 Rules of thumb:
 
+- **Resolution** (`02` §2.2.4) is the only way any rule learns which object a
+  pointer derives from: casts, constant GEPs/`ptradd`, and `phi`/`select` of one
+  object. It never walks memory or calls, so every static rule stays local.
+  Unresolvable pointers never fold; constraint operands must resolve uniquely.
 - **Address-only uses** may use the object value: `getelementptr`, `ptrtoint`,
   `ptrtoaddr`, `icmp`, `select`, `bitcast`, stores of the pointer, calls.
   Address computations are pure and may move across every range boundary.
 - **Accesses** use a pointer whose provenance is a live range of the object, or
   the object value itself when the object has no explicit range (the implicit
-  whole-function range).
+  whole-function range). An object value never grants access while explicit
+  ranges exist (`03` §3.3.8).
 - `frame.end`'s operand is the range value itself (no GEP/phi/select/cast);
   re-entering a range site while its instance is live is UB and verifier-rejected.
 - `frame.separate`'s operands are object-derived pointers of this function
-  (object bases, or constant GEPs); identical operands are rejected.
+  (object bases, or constant GEPs) with unique resolution; identical offsets are
+  rejected.
 - `frame.separate` is **side-effecting** (generic DCE keeps it) but has **no
   runtime effect and no positional semantics**: a constraint canonicalization
   may hoist it to the entry block, sink, duplicate or deduplicate it. Only its
   existence matters.
+- `frame.range`/`frame.end` carry the memory effects of the lifetime markers
+  they replace (`IntrArgMemOnly`), raised to object-extent precision by the
+  ports enumerated in `06` §6.3.1.
 
 ## 1.2 What the model guarantees
 
@@ -68,9 +77,8 @@ Rules of thumb:
    storage, as computed by the layout; objects whose ranges overlap never do.
 7. **Declared lifetimes are respected.** Transformations may extend ranges;
    shrinking is allowed only under the conditions of `02` §2.6.3 (no removed
-   access, and an address-unobserved object or materialized separations), and
-   object identities may change only for address-unobserved objects
-   (`02` §2.6.4).
+   access, and an address-unobserved object), and object identities may change
+   only for address-unobserved objects (`02` §2.6.4).
 
 **Why accesses need a range value.** The object pointer exists for the whole
 activation and cannot express "this pointer belongs to *this* live period only".
@@ -156,7 +164,7 @@ call void @llvm.frame.end(ptr %r)
 Nothing observes `%v`'s address (no `icmp`/`ptrtoint`/capture). mem2reg/SROA
 may promote it, split it or delete it; nothing has to be preserved.
 
-## 1.4 Design decisions (`07-design-questions.md`)
+## 1.4 Design decisions (`research/problem/07-design-questions.md`)
 
 | Question | ESC answer |
 | --- | --- |

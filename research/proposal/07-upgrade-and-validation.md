@@ -11,13 +11,26 @@
    the size operand; the result is format 2.
 
 Plain `alloca` with no markers is already valid new IR: an object with the
-implicit whole-function range (never merged, no folds, exactly today's
-marker-free behavior).
+implicit whole-function range (no folds, semantically today's marker-free
+behavior). If such an object's address is never observed, `frame-upgrade`
+synthesizes a use-region range for it (step 8), so its frame size is preserved
+too.
+
+**Who runs the upgrade.** The conversion has to happen before the first
+middle-end pass that could observe the old lifetime facts, so it is inserted
+automatically, not left to the user: `opt`/`llc`/`lli` prepend `frame-upgrade`
+whenever the module contains `llvm.lifetime` (the parser records it in a module
+flag), `-disable-frame-upgrade` is the explicit escape for tests that want the
+legacy path, and the clang/rustc pipelines list the pass first. Legacy IR that
+is never upgraded executes today's marker semantics, *including today's known
+inconsistencies* (`#45725`, `#132085`): legacy mode is a compatibility window,
+not a correctness claim. Everything in this proposal applies after the upgrade;
+a tool that consumes IR without it is out of the model's scope by construction.
 
 ## 7.2 `frame-upgrade`
 
 1. **Marker-free alloca**: keep the object; all uses work through the implicit
-   range. No rewriting.
+   range. No rewriting, except that step 8 applies.
 2. **Single pair** (`alloca; start; …; end`): create `%r = frame.range(%o)` at
    the `start` (hoisted to the nearest common dominator of the region's uses if
    the `start` is conditional — a widening); rewrite every **access** use
@@ -39,19 +52,45 @@ marker-free behavior).
 5. **Old optimized bitcode**: a comparison may already have been folded by a
    previous compiler under the old "distinct allocas" assumption, and the
    current IR no longer shows the observation. To reproduce the old assumption,
-   the upgrader marks every alloca whose address is observed (an `icmp`/
-   `ptrtoint`/`ptrtoaddr` of a derived pointer, an escaping store of the
+   the upgrader marks every alloca whose address is **still observed** (an
+   `icmp`/`ptrtoint`/`ptrtoaddr` of a derived pointer, an escaping store of the
    pointer, or an address-capturing call) as `distinct`. This preserves the old
-   behavior exactly where it mattered; the cost is lost reuse for observed
-   objects in old modules, never correctness; the validation corpus quantifies it.
+   behavior exactly where an observation survives; the cost is lost reuse for
+   those objects in old modules, never correctness.
+   **Residue, stated as a scope boundary:** a comparison that the old compiler
+   already erased leaves no observation to detect, so the upgrader cannot
+   recover it. The alternative (mark *every* static alloca `distinct`) would
+   reproduce the old model exactly but delete all stack reuse for old modules;
+   it is rejected. The residue is confined to IR whose constants were produced
+   by an inconsistent model — there was no well-defined behavior to preserve
+   there anyway — and new frontends do not produce it.
 6. **Zero-size allocas** keep no ranges and no `distinct` ("may not be unique").
-7. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual/textual
-   IR goes through the `frame-upgrade` pipeline pass; bitcode goes through the
+7. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual IR goes
+   through the `frame-upgrade` pipeline pass; bitcode goes through the
    reader hook (`AutoUpgrade`), which runs the same conversion.
+8. **Use-region synthesis for marker-free, address-unobserved allocas.** The
+   current backend starts a marker-free slot's lifetime at its first use
+   (`StackColoring.cpp:604`, the first-use scheme) and merges it with anything
+   whose live interval does not overlap; leaving such an object on the
+   implicit whole-function range would drop that reuse. The upgrade therefore
+   performs the same analysis once, explicitly, and freezes the result in the
+   IR: an alloca with no markers and **no address observation** (no
+   `icmp`/`ptrtoint`/`ptrtoaddr`, no capturing call, no store of the pointer,
+   computed over its GEP/cast/`phi` closure) gets a range from its first use to
+   its last use, and its accesses are rewritten to the handle (as in step 2).
+   An observed marker-free alloca keeps the implicit whole-function range (no
+   reuse, no folds). The synthesis is sound for the same reason splits are
+   (`02` §2.6.4/L7): the object is address-unobserved, every access lies inside
+   the synthesized range by construction, and the changed placement freedom is
+   invisible. After the upgrade no pass ever re-derives reuse from uses again.
+   Measured on a 646-function clang `-O2` corpus (`05` §5.7): without the
+   synthesis the object frames are +0.54 % vs today; with it, −2.7 %.
 
-The conversion only ever *widens* (the fallback is the widest); no defined
-access becomes undefined. New intrinsic names (`llvm.frame.*`) avoid the
-`#153917`/`#185646` bitcode-signature churn.
+The conversion widens where it must (the fallback is the widest) and narrows
+only for address-unobserved objects (step 8), where the narrowing is
+unobservable; no defined access becomes undefined in either direction. New
+intrinsic names (`llvm.frame.*`) avoid the `#153917`/`#185646` bitcode-signature
+churn.
 
 ## 7.3 Deprecation
 
@@ -59,7 +98,8 @@ access becomes undefined. New intrinsic names (`llvm.frame.*`) avoid the
   semantics; the verifier warns on residual markers in non-legacy modules.
 - `AutoUpgrade` runs the same conversion for old bitcode; it is total.
 - Out-of-tree producers emitting `alloca` (+ markers) keep working; producers
-  emitting no markers keep working unchanged (implicit ranges).
+  emitting no markers keep working unchanged (implicit ranges; unobserved
+  objects get the step-8 synthesis).
 
 ## 7.4 Compatibility notes
 
@@ -67,7 +107,9 @@ access becomes undefined. New intrinsic names (`llvm.frame.*`) avoid the
 - **Tests**: marker-based lit tests keep working under the legacy flag; new
   tests use `frame.*`; `frame-upgrade` is available as a pass.
 - **`structured.alloca`**: object with opaque physical size; markers convert to
-  ranges; its layout engine must respect constraints at the base.
+  ranges; its layout engine must respect constraints at the base. Byte-extent
+  precision is a known gap (`06` §6.3.1): sound, imprecise clobbers until the
+  size/layout story lands.
 - **MLIR `alloca_scope`**: lowers to objects + ranges.
 
 ## 7.5 `llubi` extension plan (R10)
@@ -97,13 +139,21 @@ The machine of `02` is the deliverable and `llubi` is the implementation target:
 6. **Cross-activation**: pointers keep `inv`; accesses resolve against the
    owning activation; unwinding pops frames; `setjmp` conservative; coroutine
    suspend preserves the activation.
+7. **Object resolution**: `llubi` implements `resolve` (`02` §2.2.4) once and
+   uses it for diagnostics: a `frame.separate` operand that does not resolve
+   uniquely, a fold whose arms disagree, and an object-value access to a ranged
+   object are all reportable with the instruction that caused them.
 
 llubi test programs: every reproduction of `03` (A1–A7, B1–B5, C1–C6, D1–D4)
 under canonical and enumerating placements — no two observations may disagree;
 `#169361` (fold + assume + dead overlap); `#230810` (exposed provenance across
-a refresh); stale loads/stores; coroutine suspend; EH unwind; `longjmp`; a
-mutant pass that violates the fold discipline (fold without constraint) must be
-caught.
+a refresh); stale loads/stores; same-object stale-vs-fresh comparisons
+(`icmp eq` of two instances of one object at equal offsets is `true`, while the
+stale handle still cannot access); the `phi`/`select` resolution rule (mixed
+arms do not fold, agreeing arms do); `poison` operands of `range`/`separate`;
+byval/sret relations before and after an inline step; coroutine suspend; EH
+unwind; `longjmp`; a mutant pass that violates the fold discipline (fold
+without constraint) must be caught.
 
 ### 7.5.1 The executable prototype already run for this proposal
 
@@ -150,26 +200,50 @@ checkout: `haveNonOverlappingStorage` (`InstructionSimplify.cpp:2692`, call
 `simplifyInstruction` pruning path (`CloneFunction.cpp:880`,
 `CloneAndPruneFunctionInto` :990).
 
+A third prototype (`work/review/esc_folds.py`, output
+`work/review/esc-folds-run.txt`) executes the fold matrix of `04` §4.2 row by
+row over the admissible placements of a small term language (objects, constant
+GEPs, range views, `phi`/`select` arms, foreign pointers) and checks the three
+mutants — F6 without its constraint, F2 without its offset observation, F7
+folding a disjoint pair — each of which is caught by an explicit placement.
+`work/review/esc_corpus.py` with `esc_layout.py` and `esc_upgrade_layout.py`
+(output `esc-corpus-run.txt`) is the frame comparison of `05` §5.7: 14 clang
+`-O2` modules, 646 functions, `written/today = 1.0054`,
+`upgraded/today = 0.9726`.
+
 ## 7.6 Compiler tests
 
-- `llvm/test/Verifier/frame-*.ll`: one positive and one negative per V1–V5.
+- `llvm/test/Verifier/frame-*.ll`: one positive and one negative per V1–V7,
+  including: non-unique constraint operands, same-offset pairs, zero-size
+  ranges/`distinct`, mixed `frame.*`+`lifetime.*` on one object, cross-AS
+  `frame.separate`, `frame.end` of a non-direct value.
 - `llvm/test/Transforms/FrameUpgrade/*`: single pair, multi-pair, nested starts,
   unbalanced ends, `#28641`, `#95630`, opaque calls, fallbacks, old bitcode
-  with folded comparisons (the `distinct` reproduction).
-- `llvm/test/Transforms/InstCombine/frame-icmp.ll`: every fold-matrix row,
-  including "fold writes the constraint" and "disjoint pair does not fold".
-- `llvm/test/Transforms/Inline/frame-separate.ll`: cross-frame constraints.
+  with folded comparisons (the `distinct` reproduction), and the
+  auto-insertion/`-disable-frame-upgrade` behavior.
+- `llvm/test/Transforms/InstCombine/frame-icmp.ll`: every fold-matrix row
+  (F1–F13), including "fold writes the constraint", "disjoint pair does not
+  fold", `ne` complementarity, `phi`/`select` arms agreeing and disagreeing,
+  `poison` operands, vectors, and the same-object offset observation.
+- `llvm/test/Transforms/Inline/frame-separate.ll`: cross-frame constraints,
+  byval/sret materialization ranges, exit-path ends, `musttail` widening,
+  duplicate-constraint dedup.
+- `llvm/test/Transforms/*/frame-effects.ll`: DSE/MDA/GVN/MemCpyOpt/SROA/LICM
+  behavior around `frame.range`/`frame.end` (store-before-range dead,
+  load-after-end unreachable, reset invisible to NoAlias queries on other
+  objects, handle aliases its object in BasicAA).
 - `llvm/test/CodeGen/X86/frame-layout.ll`: `StackColoring` no longer runs;
-  packing, alignment, determinism, the `#132085` refusal.
+  packing, alignment, determinism, the `#132085` refusal, zero-size objects.
 - Corpus: `opt -passes=frame-upgrade,verify` plus the debug checkers over the
-  test-suite `.ll`; 100 % acceptance expected.
+  test-suite `.ll`; 100 % acceptance expected; `-verify-frame-access` over the
+  `-O2` pipeline corpus.
 
 ## 7.7 Measurements that decide acceptance
 
 | Claim | Measurement |
 | --- | --- |
 | the measured fold survives | inlined self-assignment shapes; `7zip/MyString.h`; branch/code-size deltas |
-| no stack regression | frame sizes over llvm-test-suite at `-O2`/`-Os`, with the 8200 B `foo` anchor; the `#143800` bar (0 % exec, 0 % compile, −0.1 % code, −1.4 % stack) as reference |
+| no stack regression | frame sizes over llvm-test-suite at `-O2`/`-Os`, with the 8200 B `foo` anchor (the first-hand 646-function corpus is `05` §5.7); the `#143800` bar (0 % exec, 0 % compile, −0.1 % code, −1.4 % stack) as reference |
 | no compile-time regression | `-ftime-report` for upgrade/layout and the debug checkers |
 | reuse quality | extents per function, frame bytes, number of constraints and of constraints whose folded value died |
 | correctness | llubi enumerating mode over the catalogue; Alive2 as a differential filter where expressible (not an authority) |

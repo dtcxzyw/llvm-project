@@ -4,21 +4,30 @@
 
 ### V1 — constraints
 
-- `llvm.frame.separate(ptr %a, ptr %b)`: both operands are derived, through
-  constant GEPs/bitcasts, from object declarations of this function **or from
-  `frame.range` values of such objects**, or are `poison`. The **base objects**
-  are what the constraint talks about.
+- `llvm.frame.separate(ptr %a, ptr %b)`: both operands have **unique
+  resolution** (2.2.4) to object declarations of this function (through the
+  allowed cast/GEP chain, including `frame.range` results), or are `poison`.
+  The resolved pairs `(o1,off1)`, `(o2,off2)` are what the constraint talks
+  about.
 - Different base objects: the pair joins `Constr`; M2 separates their extents.
-- Same base object: the operands must have different constant offsets; the
-  instruction is then an *offset observation* (2.2.3) that imposes nothing on
-  the placement. Identical offsets (or the same value) are rejected as
-  unsatisfiable.
+- Same base object: the offsets must differ; the instruction is then an *offset
+  observation* (2.2.3) that imposes nothing on the placement. Identical offsets
+  (or the same value) are rejected as unsatisfiable.
+- Both offsets are constant; a `phi`/`select` operand (non-unique resolution),
+  a dynamic GEP, an `inttoptr`/load result, or any other foreign pointer is
+  rejected. This is deliberate: constraints must be decidable in O(1) and
+  function-local. A pass that cannot produce such an operand must not fold
+  (2.6.1).
+- The two operands must be pointers in the same address space (the model's
+  object rules apply to the default stack address space; see V2).
 - `poison` operands: no effect (so DCE of an object does not leave invalid IR).
-  A fold that cannot name both objects must not fold.
-- The result is `void`. The intrinsic has side effects so generic DCE keeps it,
-  but it has no runtime effect and no positional semantics; a dedicated
+  `undef` is treated as `poison` for this purpose. A fold that cannot name both
+  objects must not fold.
+- The result is `void`. The intrinsic has side effects (an `IntrWriteMem`
+  `IntrInaccessibleMemOnly` call, `06` §6.3) so generic DCE keeps it, but it has
+  no runtime effect and no positional semantics. A dedicated
   constraint-canonicalization pass may hoist it to the entry block, sink,
-  duplicate or deduplicate it (dedup by operand pair). Constraints are
+  duplicate or deduplicate it (dedup by resolved operand pair). Constraints are
   function-local.
 
 *Cost*: O(1) per call.
@@ -31,27 +40,38 @@
   is monotone (passes may add, never clear).
 - Dynamic allocas (non-entry, VLAs, `stacksave`/`stackrestore` region) are
   outside the model: they carry no ranges, no `distinct`, no constraints.
+- The model's objects live in one address space: the alloca's address space
+  (default address space 0 for the standard pipeline). `frame.separate` requires
+  both operands in the same address space (V1); the layout treats each address
+  space independently and never co-locates objects of different spaces.
+  Address-space changes (`addrspacecast`) produce foreign pointers, not objects.
+- Zero-size objects are allowed but supply no semantic facts: no `distinct`
+  (V2), no ranges (V3), no constraints (V1 rejects the pair), no folds (F8).
 
 *Cost*: O(1).
 
 ### V3 — ranges
 
 - `llvm.frame.range(ptr %o)`: `%o` is an object declaration (`alloca`, or the
-  result of `llvm.structured.alloca`/`parallel_alloca`) or `poison`; the result
-  is a fresh pointer value.
+  result of `llvm.structured.alloca`/`parallel_alloca`) of the model's address
+  space (V2), or `poison`; the result is a fresh pointer value. The object
+  must have a constant non-zero size (a zero-size object has no bytes to
+  range over).
 - `llvm.frame.end(ptr %r)`: `%r` is directly the result of a `frame.range` in
   the same function, or `poison`. No phi, select, bitcast, GEP or freeze; a pass
   that cannot keep this clones or drops the range instead of re-pointing it
   (the `#167733`/`#151785` class).
 - A range value may be used by `end`s, address computations, accesses and calls.
+- An object may not be opened both with `frame.range` and old
+  `llvm.lifetime.start/end` markers (V7).
 
 *Cost*: O(1); no walking of the object's uses.
 
 ### V4 — one live range per object
 
 Two clauses, both evaluated with the per-object may-live dataflow of `02`
-§2.2.2 (instruction-level, including unwind edges; implicit ranges count as
-live everywhere):
+§2.2.2 (instruction-level, including unwind edges and all `indirectbr`/`callbr`
+successors; unreachable blocks are ignored, since they cannot execute):
 
 1. **no site re-entry**: for every range site `r`, `r` is not may-live at its
    own opener (a re-entry would create a second instance);
@@ -60,8 +80,11 @@ live everywhere):
 
 *Detection*: per object, the **subset automaton** over its range sites
 (instruction-level states = the set of sites whose instance is live), which is
-exact and small (an object has 1–3 sites); the block-granularity may-live
-dataflow is the conservative pre-filter.
+exact and small (an object has 1–3 sites; the block-granularity may-live
+dataflow is the conservative pre-filter). An object with more than 8 sites is
+required to widen to at most 8 (or to the implicit range) — a defined,
+verifier-checkable repair, not an analysis failure. Clause 2 is referred to as
+**V4b** elsewhere in the document set.
 *Repair*: a site that can be re-entered or overlapped must be widened into a
 single range (delete its duplicate openers and the intervening ends, or fall
 back to the implicit whole-function range). Merely dropping an `end` is not a
@@ -73,7 +96,10 @@ missing ends, ends on paths that never opened — all accepted.
 ### V5 — scoping
 
 Ranges, constraints and `distinct` are per-function; a callee cannot end a
-caller's range (it can only use passed pointers).
+caller's range (it can only use passed pointers). A range *handle* is an
+ordinary value and may cross a call, be stored, returned, or captured; only the
+opener and the end are function-local, and only the owning activation's `λ`
+decides validity (R-LOAD).
 
 ### V6 — layout certificate (on demand)
 
@@ -87,7 +113,19 @@ recomputes from the *final* IR:
 
 The certificate recomputes `MayOverlap` **with the definition of `02` §2.2.2** —
 the same relation the layout used; a different relation would either fail to
-check the guarantee or reject a legal layout.
+check the guarantee or reject a legal layout. M3 (frames/heap/globals) is a
+frame-allocation property, not visible in one function's IR; it is checked by
+inspection of the frame allocator, not by this certificate.
+
+### V7 — no mixed modes
+
+A function may not contain both `llvm.frame.*` and `llvm.lifetime.*`
+instructions on the same object; a module is either converted (`07` §7.2) or
+legacy. Mixing on different objects is allowed while the upgrade runs, but the
+end state after `frame-upgrade` has no markers at all; the verifier rejects a
+`frame.range` whose object still has lifetime markers (the object would have
+two contradictory prescriptions). Legacy IR that never goes through the upgrade
+keeps today's marker semantics (and today's known inconsistencies, `07` §7.1).
 
 ## 3.2 Verifier error vs dynamic UB
 
@@ -95,9 +133,12 @@ check the guarantee or reject a legal layout.
 | --- | --- |
 | malformed constraint/range operand (V1/V3) | verifier error |
 | `distinct` on a dynamic/zero-size object (V2) | verifier error |
+| range on a zero-size object, or on an object with lifetime markers (V2/V3) | verifier error |
 | range re-entry or concurrent ranges of one object (V4) | verifier error |
+| mixed `frame.*` and `lifetime.*` on one object (V7) | verifier error |
 | access through a dead/stale range | dynamic poison/UB (keeps load speculation and `#157852` legal) |
 | store outside every live range | dynamic UB |
+| access through the object value of a ranged object | dynamic poison/UB, audited by `-verify-frame-access` (§3.3.8) |
 | a layout violating M1/M2 | layout bug, caught by the V6 certificate; not representable in IR text |
 
 The always-on part of the verifier is local (V1–V5). Checking that every access
@@ -119,16 +160,30 @@ constraints. A violation would leave a constant whose justification can later
 disappear — the `#169361` mechanism. It is enforced by tests per fold site and
 by the instrumented `-verify-frame-folds` (§3.5).
 
+*Implementation.* The pointer-comparison funnel carries an optional
+**constraint emitter**: an insertion point (`IRBuilder` anchor) plus a
+`MayOverlap` oracle. The oracle is a function analysis that runs the may-live
+bit dataflow of `02` §2.2.2 once, caches its result in the
+`FunctionAnalysisManager`, and is invalidated when the CFG or any range
+structure changes. Inserting a constraint does not invalidate it: `MayOverlap`
+depends on ranges only, never on constraints. Read-only consumers
+(`SimplifyQuery` without an emitter: plain InstSimplify, analyses, SCEV
+queries) decline every fold that would need a commitment; mutating consumers
+(InstCombine, the inliner, the fold sites of `04` §4.6) pass the emitter.
+There is no module-level persistent cache of `MayOverlap`; each function
+analysis instance is scoped to one pass run.
+
 ### 3.3.2 Range shrinking (2.6.3)
 
 Shrinking requires the no-access proof **and** condition 2 of 2.6.3: the object
-is address-unobserved, or every separation the removed overlap implied for a
-surviving observation is materialized as `frame.separate`. Folds are already
-protected by their own constraints; *unfolded* observations are what the second
-condition protects. Violating the first turns defined accesses into poison/UB;
-violating the second can turn a forced-false observation into a
-placement-dependent one. Both are checked by the instrumented
-`-verify-frame-shrink`.
+must be address-unobserved (no surviving `icmp`/`ptrtoint`/`ptrtoaddr`, no
+capturing call, no escaping store, no `frame.separate` operand). There is no
+"materialize the separations instead" variant: ranges are the frontend's
+prescription and an observed object keeps them. Folds are already protected by
+their own constraints; *unfolded* observations are what condition 2 protects.
+Violating the first condition turns defined accesses into poison/UB; violating
+the second can turn a forced-false observation into a placement-dependent one.
+Both are checked by the instrumented `-verify-frame-shrink`.
 
 ### 3.3.3 Splitting and merging objects (2.6.4)
 
@@ -194,6 +249,37 @@ markers violates SSA": address computation lives on the object value and is
 fully movable; only access validity needs a live range value, so no address has
 to be re-derived when a range opens or closes.
 
+### 3.3.8 Access handles: the port obligation and its audit
+
+The strict rule of R-LOAD/R-STORE ("an access to an object with explicit ranges
+must go through a range-derived handle; the object value is address-only") is
+what makes freshness derivable for *all* pointers of the object, including
+pointers created before any range and exposures via `ptrtoint`. It is a rule
+about accesses, so it cannot be enforced by the verifier after the fact (a
+pointer's provenance may flow through memory). It is therefore (a) a fixed
+design rule with (b) a bounded port list and (c) a best-effort auditor.
+
+Passes that create, move or rewrite accesses and must preserve the rule:
+
+| Pass / mechanism | What it must do |
+| --- | --- |
+| `frame-upgrade` (`07` §7.2) | rewrite region accesses to the range value; fall back to the implicit range when provenance cannot be preserved |
+| inliner (`02` §2.6.6) | when it materializes a range for a cloned object, rewrite that object's accesses to the handle |
+| `MemCpyOpt` call-slot / `performStackMoveOptzn` | pass the range handle to the call (or create/extend a range); never re-point an existing ranged access to the object value |
+| `PromoteMemToReg` / mem2reg | promotion deletes the object and all accesses; if the object has ranges, it may only promote when the result is unobservable, else it declines (today's `isAllocaPromotable` shape) |
+| `SROA` / `LogicalSROA` | carry the handle through field rewrites; split only unobserved objects; the pieces get their own ranges |
+| byval/sret materialization, coroutine outlining, `CodeExtractor`/`HotColdSplit` | a range handle is an ordinary value and may cross the call/outline boundary (the opener and end stay in the owning function, V5); accesses on the far side use the passed handle |
+| `LoopVectorize`/`VPlan`, `LowerMatrixIntrinsics`, TRE, InstCombine rewrites | when an access's base resolves to a ranged object, keep or create the handle at a dominating position; the fallback is to widen the range, never to use the object value |
+
+`-verify-frame-access` is a best-effort auditor, not a verifier rule: for every
+load/store/atomic/memintrinsic in the function it runs `resolve` (2.2.4) on the
+pointer and reports when the pointer uniquely resolves to an object **with**
+explicit ranges along a path that never crosses a `frame.range` (a
+range-derived handle resolves through it, `2.2.4`). Pointers whose provenance
+flowed through memory or through mixed phis are not caught; those remain the
+discipline of the passes above. Running the auditor over the pipeline corpus
+(the `07` test plan) is what keeps the port honest.
+
 ## 3.4 Producibility
 
 | Rule | Fallback |
@@ -219,17 +305,19 @@ decision and the checker validates it.
 | `-verify-frame-folds` | instruments the fold helper: records `(o1,o2)` before each fold and checks at the end that each pair is covered by a constraint, `distinct`, a permanent cross-class fact, or same-object offsets. A post-hoc scan of constants is impossible (their operands are gone) |
 | `-verify-frame-shrink` | instruments range shrinking: snapshots surviving address observations before the edit and checks condition 2 of 2.6.3 after it |
 | `-verify-frame-inline` | instruments the inliner: records cloned-object/caller pairs and checks each against M1 (`MayOverlap`) or an inserted constraint |
+| `-verify-frame-access` | best-effort audit of access handles (§3.3.8): resolves each access pointer and reports object-value accesses to ranged objects; provenance that flowed through memory is out of its reach and stays a pass discipline |
 
 ## 3.6 Complexity
 
 | Analysis | Cost |
 | --- | --- |
-| V1/V2/V3/V5 | O(1) per instruction |
-| V4 | per-object subset automaton over its sites (exact, 1–3 sites); may-live dataflow as pre-filter |
+| V1/V2/V3/V5/V7 | O(1) per instruction; V1/V3 resolution is O(SSA chain) |
+| V4 | per-object subset automaton over its sites (exact, ≤8 sites); may-live dataflow as pre-filter |
 | `Live` may-dataflow | O((V+E)·R/64) words |
 | `MayOverlap` exact | O(V+E) per range-site pair; cheap form is one dataflow |
 | layout | interval/graph packing over M1 ∪ constraints |
 | V6 certificate | recompute `MayOverlap` + compare |
+| `-verify-frame-access` (audit) | O(chain) per access pointer; no AA |
 
 No use-walking of objects to find lifetimes; constraints and ends are direct
 operands.

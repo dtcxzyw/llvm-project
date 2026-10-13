@@ -40,7 +40,7 @@ The model uses this conservative relation everywhere. The two dossier cases:
 
 Given the final IR:
 
-1. compute `Separate` (M1 ∪ constraints ∪ distinct);
+1. compute `Separate` (M1 ∪ constraints ∪ distinct), per address space;
 2. order objects deterministically (definition order; largest first for
    packing);
 3. place each object at the lowest aligned offset whose extent does not overlap
@@ -51,14 +51,22 @@ Given the final IR:
 
 Properties:
 
-- **Cannot fail**: a fresh extent is always available.
-- **Deterministic**: same IR → same layout (placements are observable).
+- **Cannot fail**: a fresh extent is always available (the frame grows).
+- **Deterministic**: same IR → same layout. This is a *reproducibility*
+  property, not a semantic one: every valid placement is a machine behaviour
+  (`02` §2.5), so the layout is free to choose any of them; determinism keeps
+  builds and tests comparable and is what the round-trip tests pin.
+- **Frame size** = the aligned end of the last extent (plus the `stacksave`
+  region and alignment padding); the V6 certificate reports it.
 - **Frame size = f(Separate, sizes, alignments)**: the packing heuristic is the
   only quality knob; correctness is the exact `Separate` relation, re-checked
-  by the V6 certificate.
+  by the V6 certificate. The certificate checks M1/M2/M4 only; it does not
+  demand a particular packing, so a better heuristic can ship without touching
+  the model.
 - **No shrinking, ever**: the layout never narrows a range; declared lifetime is
   respected. This is the change that kills `#132085` by construction.
-- Same-object offset observations (`02` §2.2.3) impose nothing on the layout.
+- Same-object offset observations (`02` §2.2.3) impose nothing on the layout;
+  zero-size objects are placed at offset 0 and consume nothing.
 
 ## 5.4 Inlining
 
@@ -67,7 +75,8 @@ Properties:
    become co-locatable (2.6.6): comparisons of a cloned object against caller
    values, and address-observed cloned/caller pairs (conservative capture
    rule). Pairs already covered by `MayOverlap` (both live during the call)
-   need nothing.
+   need nothing. Insert at the entry block; dedup by resolved pair; compute
+   `MayOverlap` before insertion (it cannot change, `04` L8).
 3. Ranges live at a return get an `end` per exit path (as today's inliner does
    for `lifetime.end`); if impossible (critical edges, `musttail`), leave the
    range live — a widening.
@@ -75,6 +84,15 @@ Properties:
    inlined region (the faithful mapping of "one activation" to "one inlined
    region"), and, when that happens, all of the object's accesses are rewritten
    to the new range value — otherwise defined accesses become poison/UB (2.6.6).
+5. `byval` storage and `sret` return slots that the inliner materializes in the
+   caller get a range covering the inlined call region (or the implicit range).
+   This is what keeps `&byval_arg != &callee_local` true after the merge: the
+   byval storage is live across the whole region, so M1 separates it from every
+   callee object that is live inside.
+6. A constraint whose operands would no longer resolve uniquely after
+   substitution (a `phi` of different objects) is rewritten to the resolved
+   object or the inline declines; objects named by a constraint are never
+   merged into one.
 
 Stack-size properties:
 
@@ -135,11 +153,48 @@ Run in this checkout (`build/bin/{clang,llc,lli,opt}`; raw logs in
 | loop-local with taken address | alloca in the entry block, markers per iteration in the loop body | object + one range per iteration, exactly that shape |
 | first-use-off frame bytes | 12 large TUs: 241 536 → 242 160 = **+0.258 %**, 9/12 files unchanged (a 21-TU run once measured +0.71 %; same order) | the model does not shrink declared ranges; frontends declare tighter scopes where they can (Julia, C++ temporaries) |
 
-The only deliberate optimization loss is the `#34450` "unescaped alloca vs
-arbitrary pointer" fold, which is unsound as implemented and dropped by F9; the
-reported reproducer no longer manifests in this checkout for unrelated
-loop-analysis reasons. The validation plan (`07` §7.7) re-runs all of the above
-with the real implementation.
+**Corpus measurement (first-hand; scripts `work/review/esc_layout.py`,
+`esc_upgrade_layout.py`, `esc_corpus.py`, output `esc-corpus-run.txt`).**
+14 clang `-O2` modules (`lib/Support` + `lib/IR`), 646 functions with stack
+objects, each function compared against the surviving frame objects of its
+post-`stack-coloring` MIR:
+
+| corpus | alloca bytes | today (object frame) | ESC as written | ESC after `frame-upgrade` synthesis |
+| --- | --- | --- | --- | --- |
+| 646 functions / 14 modules | 90 419 | 85 392 | 85 856 (**+0.54 %**) | 83 056 (**−2.7 %**) |
+
+"ESC as written" uses declared ranges only; a marker-free object keeps the
+implicit whole-function range. "After upgrade" adds the synthesis of `07` §7.2
+step 8: existing markers become ranges, and a marker-free object that is
+address-unobserved gets a first-to-last-use range — the relation today's
+first-use scheme computes, now written into the IR once. The unit is
+object-frame bytes (surviving slots, aligned; spill slots and fixed objects
+excluded); the packing heuristic moves this number, correctness does not.
+The measured reason the synthesis is needed: today's `StackColoring` starts a
+marker-free slot's lifetime at its first use (`StackColoring.cpp:604`), so
+without it old marker-free modules would lose that reuse. Sizes come from the
+IR type layout (padding-aware, no ABI corner cases) on the ESC side and from
+the MIR frame objects on the today side.
+
+The measured cost is not the whole story: the model deliberately gives up a
+small, bounded set of optimizations. The complete list (this replaces the
+earlier claim that `#34450` was the only loss):
+
+| Deliberate loss / pessimization | Why | Bound / evidence |
+| --- | --- | --- |
+| `#34450`-family "unescaped alloca vs arbitrary pointer" folds | unsound as implemented (F9); the property belongs to the shared pointer model | the reproducer no longer folds in this checkout anyway |
+| the 3-way merge of the `foo` example (`#143800`'s use-region answer: 1 extent) | `x`/`y` are declared-overlapping; shrinking an observed object's range is not allowed (2.6.3) | ESC 8192 B vs today 8200 B; the 4 KiB ideal needs new frontend declarations, not a compiler shrink |
+| constant folds against `byval`/`sret`/argument storage before inlining (F5b) | the justification (different live activations, M3) is rewritten by inlining; preserving it would need constraints naming foreign pointers | the *relation* is still enforced (M3, then M1); only the constant is deferred to inlining; the measured sret shape is not folded today either |
+| inliner constraints for address-observed, disjoint-range cloned/caller pairs | source inequalities must survive the merge (2.6.6) | minimal shape 1024 B → 2048 B; `captures(address)`/`nocapture` narrowing; unobserved objects keep full cross-call reuse |
+| `performStackMoveOptzn`-style alloca merging | identity merge requires both objects unobserved **and** `¬MayOverlap` (2.6.4) | a merge of observed objects is exactly the unobservable/`#45725` hazard |
+| field-level reuse inside an address-observed object | no sub-extents; object identity is atomic | today's SROA already refuses to split observed allocas (measured) |
+| C23 "temporary need not be unique" objects | conservatively distinct while live; frontends may share when ranges are disjoint | frontend choice; no semantic loss |
+| reuse for observed objects in old bitcode | the upgrader conservatively marks observed allocas `distinct` (`07` §7.2 step 5) | correctness over reuse in a compatibility path; quantified by the corpus run |
+| one constraint slot per fold whose folded value later dies | constraints are permanent (2.6.5) | at most one slot per fold; no bookkeeping |
+
+None of these changes a defined behaviour; each is either a sound pessimization
+or a deferred fold. The validation plan (`07` §7.7) re-measures all of them with
+the real implementation.
 
 ## 5.8 Constraint lifecycle
 

@@ -1,6 +1,6 @@
 # 06 — Optimizations and Frontends
 
-## 6.1 `05-optimizations-to-preserve.md` section by section
+## 6.1 `research/problem/05-optimizations-to-preserve.md` section by section
 
 | `05` item | ESC effect |
 | --- | --- |
@@ -13,7 +13,7 @@
 | §5.2.2 heap/stack disjointness | Preserved via the shared model (F5). |
 | §5.2.3 unescaped/guess folds | Dropped (F9); the unsound half of `foldAllocaCmp`. |
 | §5.2.4 `unnamed_addr` | Unchanged (globals). |
-| §5.2.5 `byval` | Shared-model storage class (F5); after inlining it is a caller object. |
+| §5.2.5 `byval` | Foreign storage (F5b): the source relation is enforced by M3 (different live activations) and, after inlining, by M1 (the byval storage is live across the inlined region); the constant fold is deferred to inlining. |
 | §5.3.1 stores before `end` are dead | `frame.end` is an exact terminator. |
 | §5.3.2 stores before start are dead / loads poison | `frame.range` resets contents; loads before it are poison. |
 | §5.3.3 memory-use analysis | Range ops are byte-exact clobbers on the object; no marker may-alias games (`#194940`/`#132952` become structurally impossible). |
@@ -37,14 +37,13 @@
 
 ## 6.3 Effect on specific passes and analyses
 
-- **InstCombine / InstSimplify**: the pointer-`icmp` path implements F1–F10.
+- **InstCombine / InstSimplify**: the pointer-`icmp` path implements F1–F13.
   Read-only simplifications use F1/F3/F4/F5; mutating folds add constraints for
   F2/F6. `foldAllocaCmp`'s guess half is deleted.
 - **DSE / MemorySSA / MDA**: objects are extents; `frame.range` is a write
   (reset to `undef`) of the object's bytes, `frame.end` a terminator/clobber of
-  it; alias queries are precise; speculation follows the existing poison/UB
-  rules. Without this MemorySSA definition the calls would be full clobbers and
-  the promised optimizations would be lost.
+  it; alias queries are precise (§6.3.1). Without this definition the calls
+  would be full clobbers and the promised optimizations would be lost.
 - **mem2reg / SROA**: promotion deletes objects; independent splits only for
   unobserved objects; no sub-extents.
 - **GVN / LICM / SimplifyCFG**: range ops are clobbers of the object; loads
@@ -69,17 +68,158 @@
 - **`captures(address)`**: the precision knob for the inliner rule and the
   split/merge preconditions.
 
+### 6.3.1 `frame.*` memory effects and the analysis ports
+
+The three intrinsics are declared so that generic analysis is safe by
+construction, and a bounded set of precision hooks raises them to object-extent
+precision. The declarations (TableGen, `Intrinsics.td`):
+
+```tablegen
+def int_frame_range
+  : DefaultAttrsIntrinsic<[LLVMMatchType<0>], [llvm_anyptr_ty],
+                          [IntrArgMemOnly, IntrWriteMem]>;
+def int_frame_end
+  : DefaultAttrsIntrinsic<[], [llvm_anyptr_ty],
+                          [IntrArgMemOnly, IntrWriteMem,
+                           NoCapture<ArgIndex<0>>]>;
+def int_frame_separate
+  : DefaultAttrsIntrinsic<[], [llvm_anyptr_ty, llvm_anyptr_ty],
+                          [IntrWriteMem, IntrInaccessibleMemOnly,
+                           NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+```
+
+- `frame.range`/`frame.end` print as `memory(argmem: write)`: not trivially
+  dead, and generic `getModRefInfo(Call, Loc)` returns Mod exactly when the
+  operand's object extent aliases `Loc`. They need no per-pass special case to
+  be *sound*; they need one shared precision hook.
+- `frame.range` deliberately has **no** `NoCapture`: the result is derived from
+  the operand, which LLVM models as a capture. Instead `frame.range` is added
+  to `isIntrinsicReturningPointerAliasingArgumentWithoutCapturing`
+  (`ValueTracking.h:454`) with `return !MustPreserveProvenance;` — the same
+  passthrough treatment as `launder.invariant.group` (`ValueTracking.cpp:7303`)
+  — so `getUnderlyingObject` resolves a range value to its object and capture
+  tracking sees a passthrough, not a capture.
+- `frame.separate` must survive DCE but must disturb nothing:
+  `IntrNoMem + IntrHasSideEffects` is turned into `MemoryEffects::unknown()`
+  (`IntrinsicEmitter.cpp:497`) — a full clobber, unacceptable —
+  `IntrWriteMem + IntrInaccessibleMemOnly` is the `llvm.assume` recipe
+  (`memory(inaccessiblemem: write)`): AA answers `NoModRef` for any accessible
+  location and DCE keeps the call. It still needs two explicit MemorySSA hooks
+  (`MemorySSA.cpp:1770`, next to `assume`, creates no access; `:288`, next to
+  the `assume` clobber check) so it is not modeled as a clobber. It is a
+  *fact*, not an access; `MemoryEffects` cannot express it, so a small
+  dedicated analysis (`FrameSeparateInfo`) exposes it to BasicAA and to the
+  pointer-equality folds — the one place where consumers must be taught
+  explicitly.
+
+Semantically:
+
+| intrinsic | bytes | analyzers must model it as |
+| --- | --- | --- |
+| `frame.range(o)` | reset to `undef` | a **def of the whole extent of `o`** (kill): a reached opener makes a preceding load `undef` (GVN/NewGVN) and preceding stores dead |
+| `frame.end(r)` | unchanged | a **terminator/clobber of the whole extent of `o`**: earlier stores are dead, later accesses are poison/UB (DSE `getLocForTerminator`/`isMemTerminatorInst`) |
+| `frame.separate(a,b)` | unchanged | nothing (an `assume`-style fact); never removable |
+
+**The hook architecture** (from the full audit of `llvm.lifetime` consumers in
+this checkout: **168 distinct sites in 68 files**; the complete per-consumer
+table is `work/review/frame-memory-effects.md`):
+
+- **One shared precision hook** — `MemoryLocation::getForArgument`
+  (`MemoryLocation.cpp:220-234`): generalize the existing
+  `dyn_cast<AllocaInst>` to `resolve` (`02` §2.2.4), returning
+  `MemoryLocation(object, precise(size))` for `frame.range`'s object and
+  `frame.end`'s range value. Every consumer (BasicAA's per-arg refinement,
+  MDA's `GetLocation`, DSE's `getForDest`/`getLocForWrite`, GVN) inherits the
+  precision from here.
+- **Two semantic hooks** — MDA's "reached an opener while scanning backwards ⇒
+  `MemDepResult::getDef`" (`MemoryDependenceAnalysis.cpp:427-455`, which is
+  what makes GVN/NewGVN fold the load to `undef`: `GVN.cpp:1727`,
+  `GVN.cpp:2763`/`NewGVN.cpp:1500`) and DSE's terminator handling
+  (`DeadStoreElimination.cpp:1491-1508`) plus the never-remove rule
+  (`:1422`).
+- **One new fact source** — `FrameSeparateInfo`, consulted by BasicAA next to
+  the existing `separate_storage` assume path
+  (`BasicAliasAnalysis.cpp:1636-1678`) and by the fold funnel (`04` §4.6).
+- Everything else (Attribute/capture tracking, LCSSA, PredicateInfo,
+  JumpThreading, LSR, PartialInlining, CodeExtractor, CoroFrame, SafeStack,
+  StackProtector, ASan/HWASan/MSan/MTE, TypeSanitizer, MoveAutoInit, VPlan,
+  LoopVectorize, LowerMatrixIntrinsics, InferAddressSpaces, TRE,
+  CodeGenPrepare, SelectionDAG/FastISel/GlobalISel, …) is a mechanical
+  operand-shape port from the lifetime case, listed with file:line in the
+  report. Three rules that are *not* mechanical:
+  - `frame.range`/`frame.end` are **clobbering** users (the opposite of the
+    `MoveAutoInit.cpp:85` lifetime treatment) and **not deletable**
+    (`Local.cpp:470`, `InstCombineCalls.cpp:3858` may only delete a pair whose
+    range value is unused).
+  - A range value can **never be re-pointed** (V3): passes that replace an
+    alloca or move markers (`PromoteMemoryToReg.cpp:91`,
+    `SROA.cpp:4141`, `SROA.cpp:1270`, `CoroFrame.cpp:1201`,
+    `CodeExtractor.cpp:490`, `InferAddressSpaces.cpp:549`,
+    `ControlHeightReduction.cpp:1585`, `HWAddressSanitizer.cpp:1354`) must
+    either decline or create a fresh object with a fresh range; rewriting the
+    range value's operand is a verifier error, and silently dropping an opener
+    is a soundness bug.
+  - Passes that predicate or phi-replace operands
+    (`LCSSA.cpp:114`, `PredicateInfo.cpp:301`) must not touch range values;
+    a range handle is a first-class value that may cross calls, but not be
+    restructured.
+
+**Where object-extent precision is not available from the current IR** (stated
+rather than papered over):
+
+- `llvm.structured.alloca` / `parallel_alloca`: `MemoryLocation.cpp:223`
+  recognizes only `AllocaInst` and falls back to `getBeforeOrAfter`;
+  `getBaseObjectSize` (`MemoryBuiltins.cpp:582`) has no case and the back end
+  (`SelectionDAGBuilder.cpp:8121`, `IRTranslator.cpp:3062`,
+  `AddressSanitizer.cpp:980`) requires an `AllocaInst` for a frame slot. With
+  current IR the clobbers are sound but imprecise; closing this needs an
+  explicit size/layout story (the `elementtype` on `StructuredAllocaInst`
+  covers the common case; the back end needs the frame-slot representation).
+- Objects erased by promotion/splitting: a range value cannot be re-pointed,
+  so the only correct ports are "decline" or "new object + new range"; there is
+  no in-place rewrite.
+- DSE's ability to *remove stores of a previous range* requires normalizing
+  the bases of stores that went through the previous range value to the common
+  object (`isOverwrite`, `DeadStoreElimination.cpp:1195`); without that
+  normalization the opener remains a barrier but does not kill the previous
+  range's stores. This is a precision item with a sound fallback.
+
+Nothing in this list needs alias analysis to find lifetimes: the object always
+comes from `resolve` on the instruction's own operand, and every consumer
+either inherits the hook or declines.
+
 ## 6.4 Frontends
 
 **Migration cost, stated plainly.** Every access inside a declared range must go
 through a range value. For a frontend this is an addressing-layer change
 (clang's `Address`/`LocalDeclMap`, rustc's `PlaceRef`, the Swift/Julia/CIR
 equivalents), not a local pointer swap. Three mitigations: an object with no
-explicit range keeps the implicit whole-function range and needs **no** change
-(so `-O0` and marker-free IR work unchanged); a frontend can migrate variable by
-variable; and the upgrade pass rewrites accesses with an implicit-range fallback
-when provenance cannot be preserved. Freshness (frontend need 4) exists for
-range-derived pointers.
+explicit range keeps the implicit whole-function range (semantically unchanged;
+the upgrade synthesizes a use-region range for the unobserved ones, so
+marker-free IR also keeps its frame size, `07` §7.2 step 8); a frontend can
+migrate variable by variable; and the upgrade pass rewrites accesses with an
+implicit-range fallback when provenance cannot be preserved. Freshness
+(frontend need 4) exists for range-derived pointers.
+
+**Range precision is the frontend's responsibility.** A declared range is the
+semantic fact (C1): two objects whose declared ranges overlap must have
+different addresses, and an address observation outside every range sees only
+the placement. Therefore a frontend may end a range only at a point where
+(i) no pointer of the object is observed (no `icmp`/`ptrtoint`/`ptrtoaddr`/
+capture/`frame.separate`) until the next opener, and (ii) the source language
+imposes no distinct-address guarantee for the object at that point. The safe
+default for an object whose address is ever compared is the full lexical scope
+(declaration to scope exit, all exit paths); a frontend that wants tighter
+ranges (last use, Julia-style use regions, C++ full-expressions) must show
+(i)+(ii) just as a compiler pass would (2.6.3). This is the mirror image of the
+compiler rule that ranges of an address-observed object are not shrunk.
+
+The language contracts this matches: C/C++ require distinct addresses only for
+objects whose *lifetimes* overlap (C11 6.5.9p6 and the lifetime rules; pointers
+of dead objects become indeterminate), and Rust documents that pointers to
+different allocations may compare equal once one is dead. ESC's
+placement-with-one-choice-per-activation gives exactly these contracts plus
+consistency for every observation channel.
 
 ### C / C++ (clang, CIR)
 
@@ -119,8 +259,11 @@ range-derived pointers.
 
 ### `structured.alloca`, `parallel_alloca`, MLIR `alloca_scope`
 
-- `structured.alloca`: an object with opaque physical size; ranges and
-  constraints work at the base; interior access stays `structured.gep`.
+- `structured.alloca`: an object with an opaque physical size; ranges and
+  constraints work at the base; interior access stays `structured.gep`. The
+  byte extent is not derivable from the current IR (`06` §6.3.1), so clobbers
+  are sound but imprecise until an explicit size/layout story (or the V6 layout
+  analysis plus a frame-slot representation) exists.
 - `parallel_alloca`: lanes are objects (a lane whose address must be unique is
   `distinct`); the anchor value is a range over the lane's object.
 - MLIR `alloca_scope`: an object per site + ranges at scope entries/exits.
@@ -141,8 +284,10 @@ and the compiler does the rest.
 
 Everything in the tree that today inspects or rewrites `llvm.lifetime`,
 `AllocaInst` identity, or frame layout must be ported. The lifetime surface in
-this checkout is 62 files / 152 sites (an independent audit's count); this
-proposal fixes the *rules* those sites must follow, not the port itself:
+this checkout is **168 sites in 68 files** (counted file:line in
+`work/review/frame-memory-effects.md`; the precise attribute set and the
+consumer list are `06` §6.3.1). This proposal fixes the *rules* those sites
+must follow, not the port itself:
 
 - **range construction/upgrade**: `frame-upgrade`, AutoUpgrade, clang/Rust
   emission;

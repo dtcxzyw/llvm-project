@@ -101,7 +101,69 @@ coloring, and the previous candidate's commit/colouring machinery.
 compares `ptrtoaddr` values; constraints are separation relations on addresses
 and stay orthogonal to non-address bits.
 
-## 8.2 Decisions on the previously open questions
+**16. "Why is an access through the object value of a ranged object poison/UB
+instead of 'allowed while some range is live'?"** Because the object value
+outlives every range: it exists before the first opener and after every end, so
+"allowed while some range is live" would let a pointer computed before a
+refresh silently reach the new bytes — the `#230810` hole — and would leave
+`ptrtoint` exposures of the object value unbound to any instance. The strict
+rule is what makes freshness derivable for *all* pointers, including those that
+predate the first range. The cost is bounded and mechanical: the ports that
+create accesses are enumerated in `03` §3.3.8, the fallback (widen the range /
+keep the implicit range) is always available, and `-verify-frame-access` audits
+the pipeline output. A relaxed variant was considered and rejected as a silent
+weakening of the guarantee, not as a shortcut.
+
+**17. "F5b defers `byval`/`sret` comparison folds; is the relation lost?"** No:
+the relation (different live activations, M3) is still enforced by the
+placement, both before inlining (different frames are disjoint) and after (the
+byval storage is live across the inlined region, so M1 separates it from every
+callee object live inside). Only the *constant* is deferred to the point where
+both sides are objects of one function, which is where the fold can write its
+own constraint. The measured `sret` shape is not folded today either, so this is
+not a regression; the complete loss list is `05` §5.7.
+
+**18. "Old bitcode whose fold was already erased."** The upgrader cannot
+recover an observation that no longer exists (`07` §7.2 step 5). It preserves
+every *surviving* observation (by marking those objects `distinct`) and accepts
+the residue: constants produced by the old inconsistent model had no
+well-defined behavior to preserve. Marking all allocas `distinct` would be
+exact but deletes all reuse for old modules; rejected.
+
+**19. "Splits and merges make placements freer than the source; why is that
+sound?"** Because they are allowed only for address-unobserved objects, and no
+pass introduces a new address observation out of nothing (`04` L7; the full
+argument is `02` §2.6.4). The one decomposition mechanism (`icmp` of `select`)
+requires an existing comparison, which is itself an observation.
+
+**20. "`frame.separate` is a position-irrelevant call; why not a metadata
+fact?"** Metadata can be dropped by passes and cannot be a *use* of the
+objects, so it could neither keep the objects alive nor block split/merge
+(invalidation would be silent). An instruction is verifiable, clones with its
+operands, is never removed by DCE (it is an `assume`-style inaccessible-memory
+write, `06` §6.3.1), and its canonicalization to the entry block is a local
+rewrite. It also is the *only* state a fold creates, so there is nothing else
+to maintain.
+
+**21. "Why not just fix `StackColoring`?"** Because the problem is not the
+coloring algorithm but the absence of a normative address semantics: as long as
+identity facts are derived from ad-hoc analyses, folds cannot stay justified
+when liveness is recomputed (`#169361`, `#131927`), and "distinct live
+allocations" remains a policy rather than a guarantee. ESC fixes the semantics
+(placement, ranges, constraints) and replaces the coloring with a layout that
+implements it. A better packing heuristic can still be developed and shipped
+inside ESC without touching the model (`05` §5.3).
+
+**22. "Vector pointers, atomics, threads, address spaces."** Vectors: values
+work, no cross-object folds (no per-lane constraint form), so nothing can
+become inconsistent (`04` F13). Atomics: the admission test is the load/store
+test; atomicity is the shared model's (`02` §2.3.1). Threads: one placement per
+activation, live frames of different threads are disjoint (M3); the model
+imposes no cross-thread ordering (the shared model's atomics do). Address
+spaces: objects and constraints live in one address space (V2); changes of
+space produce foreign pointers.
+
+## 8.2 Decisions that close the audit questions
 
 Each of these was a candidate hole during the audit; the model now *decides* it
 and the decision is part of the design, not a TODO.
@@ -146,6 +208,39 @@ and the decision is part of the design, not a TODO.
 12. **Sanitizer trap-vs-poison: unchanged shared convention.** The range regions
     are exact; whether the instrumentation traps on a dead load that the spec
     calls poison is today's documented convention (`#194940`).
+13. **Object resolution: one syntactic function.** `resolve` (`02` §2.2.4) is
+    the only way any rule learns which object a pointer belongs to; it is
+    shallow, local and O(chain), requires unique resolution for constraint
+    operands and the verifier, and lets folds handle `phi`/`select` by the
+    all-arms-agree rule (`04` F12). No alias analysis is consulted.
+14. **Memory effects: fixed, assume-shaped.** `frame.range`/`frame.end` are
+    `IntrArgMemOnly` like today's markers; `frame.separate` is an
+    `IntrWriteMem`/`IntrInaccessibleMemOnly` call (`06` §6.3.1) so DCE keeps it
+    while AA sees nothing; the consumer ports are enumerated with file
+    coordinates, including the `BasicAA` look-through that makes handles alias
+    their object.
+15. **Mixed modes are rejected.** `frame.*` on an object that still has
+    lifetime markers is a verifier error (V7); `frame-upgrade` is inserted
+    automatically by `opt`/`llc`/`lli` and the clang/rustc pipelines (`07`
+    §7.1); legacy mode is a compatibility window with today's semantics.
+16. **Range precision is the frontend's responsibility** (`06` §6.4): a
+    frontend may end a range early only where the address is unobserved and
+    the language imposes no distinctness; the compiler never shrinks an
+    observed object for it. This is the mirror of 2.6.3.
+17. **Access handles are strict and ported, not relaxed** (`03` §3.3.8): the
+    object value never grants access when explicit ranges exist; the ports that
+    create accesses are enumerated; `-verify-frame-access` is a best-effort
+    auditor whose blind spots (provenance through memory) are stated rather
+    than papered over.
+18. **`frame-upgrade` freezes the old use-based reuse in ranges.** For a
+    marker-free, address-unobserved alloca the upgrade emits a first-to-last-use
+    range (`07` §7.2 step 8), which is what today's first-use coloring computes
+    from uses. This keeps old modules' frames (measured −2.7 % object-frame vs
+    today on a 646-function corpus, `05` §5.7) without reintroducing
+    use-derived reuse in the semantics: after the upgrade the reuse fact is an
+    explicit range, stable under every later transformation. An
+    address-observed marker-free alloca keeps the implicit whole-function
+    range.
 
 ## 8.3 Comparison with the candidate designs
 
