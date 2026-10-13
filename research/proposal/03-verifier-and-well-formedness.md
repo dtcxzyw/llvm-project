@@ -4,11 +4,18 @@
 
 ### V1 — constraints
 
-- `llvm.frame.separate(ptr %a, ptr %b)`: both operands have **unique
-  resolution** (2.2.4) to object declarations of this function (through the
-  allowed cast/GEP chain, including `frame.range` results), or are `poison`.
-  The resolved pairs `(o1,off1)`, `(o2,off2)` are what the constraint talks
-  about.
+- `frame.separate` is an **entry-block declaration**: the instruction must be
+  in the function's entry block (`02` §2.2.3; R-ENTRY reads it there). A
+  constraint in any other block is a verifier error, with the defined repair
+  "hoist it to the entry block" (the canonicalizer below does exactly that).
+- Both operands have **unique resolution** (2.2.4) to object declarations of
+  this function through the allowed cast/GEP chain, or are `poison`. Because
+  the instruction is in the entry block, its operands must also be available
+  there: object declarations, entry-block constant GEPs/ptradd of them, or
+  `poison`. A `frame.range` result is *not* accepted (the opener may be
+  defined later); the fact is about the base objects, and the emitter
+  recreates the entry GEPs it needs. The resolved pairs `(o1,off1)`, `(o2,off2)`
+  are what the constraint talks about.
 - Different base objects: the pair joins `Constr`; M2 separates their extents.
 - Same base object: the offsets must differ; the instruction is then an *offset
   observation* (2.2.3) that imposes nothing on the placement. Identical offsets
@@ -24,11 +31,9 @@
   `undef` is treated as `poison` for this purpose. A fold that cannot name both
   objects must not fold.
 - The result is `void`. The intrinsic has side effects (an `IntrWriteMem`
-  `IntrInaccessibleMemOnly` call, `06` §6.3) so generic DCE keeps it, but it has
-  no runtime effect and no positional semantics. A dedicated
-  constraint-canonicalization pass **hoists** every constraint to the entry
-  block (recreating its operand GEPs there from the object and the constants;
-  if that were not possible the constraint stays where it is) and
+  `IntrInaccessibleMemOnly` call, `06` §6.3) so generic DCE keeps it. The
+  constraint-canonicalization pass moves stragglers into the entry block
+  (recreating their operand GEPs there from the objects and constants) and
   **deduplicates** constraints with the same resolved operand pair. It never
   sinks, never deletes the last constraint for a resolved pair, and never
   changes an operand's resolved pair. Constraints are function-local.

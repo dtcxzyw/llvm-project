@@ -7,7 +7,8 @@ Yes — deliberately, and per pair. The dossier's P4 problems were about a
 *global* tag: inlining multiplicity, coarse over-separation, tags lost with
 marker pairs, "the fold is not a pure simplification". ESC's constraint is
 per pair, clones with its operands, is never removed by simplification, is
-position-irrelevant, and is written exactly when the fold happens. The previous
+entry-scoped (a declaration read at activation entry, `02` §2.2.3), and is
+written exactly when the fold happens. The previous
 design avoided fold-created state by building a commit pass, a partition, a
 fold-relevance gate and a colouring policy; from the frontend's point of view
 that machinery serves no language rule. One explicit instruction per folded
@@ -63,7 +64,7 @@ post-hoc scan of constants is impossible — their operands are gone). The statu
 quo has no such discipline at all.
 
 **9. "One constraint per compared pair may be numerous (the inliner's O(N·M).)"**
-Constraints are tiny, position-irrelevant instructions, deduplicated per pair;
+Constraints are tiny entry-block declarations, deduplicated per pair;
 the inliner's insertion is bounded by the compared/captured pairs at the call
 site. Precision comes from `captures(address)`; the insertion rule itself is
 fixed (`02` §2.6.6).
@@ -136,14 +137,19 @@ pass introduces a new address observation out of nothing (`04` L7; the full
 argument is `02` §2.6.4). The one decomposition mechanism (`icmp` of `select`)
 requires an existing comparison, which is itself an observation.
 
-**20. "`frame.separate` is a position-irrelevant call; why not a metadata
-fact?"** Metadata can be dropped by passes and cannot be a *use* of the
-objects, so it could neither keep the objects alive nor block split/merge
+**20. "Why is `frame.separate` not a metadata fact, and why does it bind the
+whole activation?"** Metadata can be dropped by passes and cannot be a *use* of
+the objects, so it could neither keep the objects alive nor block split/merge
 (invalidation would be silent). An instruction is verifiable, clones with its
 operands, is never removed by DCE (it is an `assume`-style inaccessible-memory
-write, `06` §6.3.1), and its canonicalization to the entry block is a local
-rewrite. It also is the *only* state a fold creates, so there is nothing else
-to maintain.
+write, `06` §6.3.1), and it lives in the entry block, where R-ENTRY reads it:
+that is what "binding the activation" means, and there is no path on which the
+declaration is conditionally active (`02` §2.2.3). A per-execution
+(assume-like) reading is not viable: after a fold the constant is a free value
+that later passes rematerialize and move, so "the constraint dominates every
+use of the erased comparison" is untrackable — the `#169361` failure mode this
+model exists to eliminate. It also is the *only* state a fold creates, so
+there is nothing else to maintain.
 
 **21. "Why not just fix `StackColoring`?"** Because the problem is not the
 coloring algorithm but the absence of a normative address semantics: as long as
@@ -253,6 +259,13 @@ and the decision is part of the design, not a TODO.
     allocation-disjoint, range ops rebuilt or dropped, source inequalities kept
     structurally. ASan's fake stack keeps the alloca as the model object (the
     redirection is placement); no pass mints a model object from a call result.
+21. **Constraints are entry-scoped declarations.** R-ENTRY reads the entry
+    block's `frame.separate` instructions and filters `Π` by them
+    (`02` §2.2.3); the instruction's own step is vacuous, and V1 requires the
+    entry block. Binding the whole activation is the point: entry always
+    executes, so the declaration is unconditional over the activation, which is
+    what survives constant rematerialization and code motion. A per-execution
+    reading is rejected as untrackable (`08` objection 20).
 
 ## 8.3 Comparison with the candidate designs
 

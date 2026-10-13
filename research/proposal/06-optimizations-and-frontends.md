@@ -48,8 +48,9 @@
   unobserved objects; no sub-extents.
 - **GVN / LICM / SimplifyCFG**: range ops are clobbers of the object; loads
   hoisted above an opener are poison; stores hoisted out of a range must be
-  prevented (`#51838` becomes a checkable query); constraints are
-  position-irrelevant and need no special handling.
+  prevented (`#51838` becomes a checkable query); constraints are entry-scoped
+  declarations and need no special handling beyond staying at the entry block
+  when code is cloned.
 - **MemCpyOpt**: extension or unobserved removal.
 - **Inliner**: Section 2.6.6/`05` §5.4.
 - **JumpThreading / loop transforms**: may clone ranges (new sites) and
@@ -156,6 +157,11 @@ table is `work/review/frame-memory-effects.md`):
     produce no machine code at all (sanitizers optionally lower a range/end
     into poison/unpoison calls first). A backend that does not recognize them
     would otherwise emit a call to an undeclared function.
+  - `frame.separate` is an **entry-block declaration** (V1). Passes that clone
+    or splice code must keep it at the (single) entry block and deduplicate —
+    in particular the inliner rehosts callee constraints at the caller's entry
+    instead of splicing them with the body, and block-duplication (unrolling,
+    JumpThreading) must not clone a constraint into a non-entry block.
   - `frame.range`/`frame.end` are **clobbering** users (the opposite of the
     `MoveAutoInit.cpp:85` lifetime treatment) and **not deletable**
     (`Local.cpp:470`; `InstCombineCalls.cpp:3858` may only delete a pair whose

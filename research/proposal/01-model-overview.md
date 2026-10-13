@@ -48,12 +48,12 @@ Rules of thumb:
 - `frame.separate`'s operands are object-derived pointers of this function
   (object bases, or constant GEPs) with unique resolution; identical offsets are
   rejected.
-- `frame.separate` is **side-effecting** (generic DCE keeps it) but has **no
-  runtime effect and no positional semantics**: the constraint canonicalizer
-  hoists it to the entry block (recreating its operand GEPs there),
-  deduplicates identical pairs and never deletes the last constraint for a
-  pair. Only its existence matters. All three intrinsics are erased at
-  instruction selection.
+- `frame.separate` is **entry-scoped**: a declaration read once by R-ENTRY
+  (`02` §2.2.3), not a runtime assertion. The instruction is side-effecting
+  (generic DCE keeps it) but its step is vacuous; the canonicalizer hoists
+  stragglers into the entry block and deduplicates them, and never deletes the
+  last constraint for a pair. All three intrinsics are erased at instruction
+  selection.
 - `frame.range`/`frame.end` are declared like the lifetime markers they replace
   (`IntrArgMemOnly`) plus an explicit write effect, so they are never
   trivially dead; the object-extent precision is supplied by the hooks and

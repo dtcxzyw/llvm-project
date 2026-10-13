@@ -103,12 +103,13 @@ Consequences:
 channel (`icmp`, `ptrtoint`, `ptrtoaddr`, integer arithmetic, `memcmp`, opaque
 callees, repeated evaluation) reads it, so repeated observations agree.
 
-**L2 (constraints are permanent).** `frame.separate` is side-effecting, never
-removed by simplification, and has no positional semantics; cloning, hoisting
-and duplicate-deduplication preserve at least one constraint for every resolved
-pair (the canonicalizer never sinks one, never deletes the last one, `03` V1).
-`distinct` is monotone. Hence every fold performed by F2/F6 keeps its
-justification forever.
+**L2 (constraints are permanent).** `frame.separate` is an entry-block
+declaration read by R-ENTRY: side-effecting, never removed by simplification,
+and independent of control flow (entry always executes). Cloning keeps it at
+the clone's entry; the inliner rehosts it at the caller's entry; the
+canonicalizer hoists stragglers and deduplicates, but never sinks one and never
+deletes the last one for a pair (`03` V1). `distinct` is monotone. Hence every
+fold performed by F2/F6 keeps its justification forever.
 
 **L3 (folds read or write only explicit facts).** F1/F3/F4/F5 read; F2/F6 write
 one instruction. There is no hidden state, no marker to move, no partition to
@@ -261,11 +262,11 @@ test (`02` §2.6.6), the shrink/split preconditions, and the layout, so the
 relation has exactly one implementation. The analysis is linear and needs no
 alias information.
 
-**Where constraints are inserted.** The emitter inserts at the anchor carried
-by the query (the fold site); a later constraint-canonicalization run moves
-everything to the entry block and dedups by resolved pair. Both positions are
-equivalent (`frame.separate` has no positional semantics, V1), and inserting
-at the fold site keeps the transform local and testable.
+**Where constraints are inserted.** The emitter inserts at the **entry block**
+of the function: the constraint is an entry-scoped declaration (`03` V1), so
+that is its canonical and only form. The canonicalization pass is the guard for
+IR from other producers: it hoists stragglers into entry and dedups by resolved
+pair; it never sinks, and never removes the last constraint for a pair.
 
 **Resolution in the funnel.** `haveNonOverlappingStorage` and the other
 per-pointer helpers gain the shared `resolve` helper (`02` §2.2.4) instead of

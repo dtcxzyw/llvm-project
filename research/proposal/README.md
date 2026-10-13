@@ -43,8 +43,9 @@ Two principles follow, and they are the whole design:
 3. An object with **no** range has an implicit whole-function range: its own
    pointer is the access handle (today's marker-free `alloca`).
 4. **Constraint** — `call void @llvm.frame.separate(ptr %a, ptr %b)`: a
-   side-effecting, permanent, function-local instruction asserting
-   `addr(a) ≠ addr(b)`. The only commitment a fold creates.
+   side-effecting, permanent, function-local **entry-block declaration** of
+   `addr(a) ≠ addr(b)`, read by R-ENTRY (`02` §2.2.3). The only commitment a
+   fold creates.
 5. **`distinct`** — a monotone per-object flag for frontends that need absolute
    uniqueness (e.g. GC roots): never co-located with anything.
 6. **Placement** — one choice `Π` per activation, satisfying: M1 (objects whose

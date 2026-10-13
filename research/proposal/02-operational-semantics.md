@@ -85,7 +85,32 @@ Two kinds of `frame.separate` instructions:
   address-observed for the split/merge precondition (2.6.4) — this is how a
   same-object offset fold records itself.
 
-Constraints are part of the program text; no step changes them.
+Constraints are **function-scope declarations, not runtime assertions**, and
+their scope is the entry block: V1 requires every `frame.separate` to be an
+entry-block instruction (`03` §3.1). R-ENTRY (2.3) reads the function's
+constraint set and chooses `Π` among the placements satisfying M2; the
+instruction's own step is the vacuous shadow of that entry-time effect. The
+binding is therefore unconditional over the activation, and that is deliberate,
+not an oversight:
+
+- after a fold the folded value is an ordinary constant that later passes may
+  rematerialize or move to any dominated position; "the constraint dominates
+  every use of the erased comparison" is not a property any later pass could
+  preserve or check. An assume-like, position-dependent reading would need
+  exactly that bookkeeping — the fragile "remember where the fact came from"
+  machinery this model exists to eliminate (`#169361`);
+- because entry always executes, "the constraint binds" and "the constraint is
+  declared for the whole activation" are the same statement: there is no path
+  on which the declaration is conditionally active;
+- the price is bounded and accepted: a pair compared only on a never-taken path
+  is still separated (at most one pair per fold). Measured in `05` §5.7.
+
+The instruction is the carrier because it is the only LLVM construct that
+(a) is an operand use of both objects (keeps them alive, blocks split/merge),
+(b) survives DCE, and (c) is verifier-checkable. The canonicalizer hoists
+stragglers from other producers into the entry block (recreating operand GEPs
+there) and deduplicates by resolved pair; it never sinks, and never removes the
+last constraint for a pair.
 
 ### 2.2.4 Object resolution
 
@@ -159,9 +184,14 @@ decline. This is what keeps the verifier and the folds free of alias analysis.
 
 ### R-ENTRY
 
-Push an activation; choose `Π` nondeterministically among all placements
-satisfying M1–M4 (2.5). Bind each object to `Ptr(⟨f,o,·,0⟩, Π(o).lo)`; memory
-starts `undef`. This is the only address nondeterminism, chosen once.
+Push an activation. Let `D` be the function's **constraint set**, read
+statically from its entry block: for every `frame.separate` in function `f`,
+the resolved base-object pair (or offset observation, which adds nothing to
+`D`), plus the pairs induced by `distinct`. Choose `Π` nondeterministically
+among the placements satisfying M1–M4 (2.5), with M2 instantiated at `D`. Bind
+each object to `Ptr(⟨f,o,·,0⟩, Π(o).lo)`; memory starts `undef`. This is the
+only address nondeterminism, chosen once; the entry-block constraint
+instructions are consumed here.
 
 ### R-ALLOCA
 
@@ -194,7 +224,8 @@ provenance.
 ### R-SEPARATE
 
 `call void @llvm.frame.separate(ptr %a, ptr %b)`: no dynamic effect. The
-placement chosen at R-ENTRY already satisfies M2.
+declaration was read by R-ENTRY, which chose `Π` from the placements satisfying
+M2; executing the instruction changes nothing.
 
 ### R-LOAD / R-STORE
 
@@ -508,16 +539,18 @@ inlining both are in one frame, so:
 
 Insertion details:
 
-- constraints are inserted in the entry block of the merged function; any
-  position is semantically equivalent (they have no positional semantics), the
-  entry block is canonical and avoids EH edges and `musttail` constraints;
+- constraints are inserted in the entry block of the merged function and are
+  **rehosted, not spliced**: a cloned callee constraint does not travel with
+  the inlined body, it is re-created (or deduplicated) at the caller's entry,
+  where R-ENTRY reads it;
 - `MayOverlap` is computed **before** the insertion; adding a constraint does
   not change `MayOverlap` (it depends on ranges only), so no analysis
   invalidation is needed and the inliner never has to re-query;
 - cloned constraints keep their operands' *unique* resolution (2.2.4) after
   substitution; a constraint whose operand would become a `phi` of different
-  objects must be rewritten to the resolved object or the transformation
-  declined. Duplicate constraints (same resolved pair) are deduplicated;
+  objects must be rewritten to the resolved base object (with an entry GEP if
+  offsets matter) or the transformation declined. Duplicate constraints (same
+  resolved pair) are deduplicated;
 - the inliner never merges two objects into one while a constraint names either
   of them; a merge that would leave a constraint unsatisfiable declines.
 
