@@ -29,9 +29,12 @@ For a pointer `P = Ptr(⟨inv, o, ι?, off⟩, a)` of the current activation,
 7. **Otherwise**: no fact; the placement decides, consistently for the
    execution. No fold (`eq`, `ne`, relational).
 8. **Zero-size objects**: no fact ("may not be unique").
-9. **Wildcards (`inttoptr`, `ptrmask` with a mask ≠ `-1`, loads, calls) and
-   dynamic allocas**: no fold. `poison`/`undef` operands: the comparison is
-   `poison`; nothing folds and no constraint is written.
+9. **Wildcards (`inttoptr`, `ptrmask` with a mask ≠ `-1`, loads, calls)**: no
+   fold. **Dynamic allocas**: compared with a frame object of the same
+   activation they fold by item 5 (the static frame and the dynamic area are
+   region-disjoint — permanent); compared with each other or across
+   activations, no fold (the shared model). `poison`/`undef` operands: the
+   comparison is `poison`; nothing folds and no constraint is written.
 10. **Foreign vs local (`arg`, `byval`/`sret` storage, unknown)**: no fold. A
     live parameter's storage is in another activation (M3) and genuinely
     differs while live, but the pointer may also be dangling (a dead

@@ -312,7 +312,11 @@ accesses are admitted while the caller's instance is live.
   setjmp code opens its ranges after the call or re-opens per iteration. Rare,
   defined, and cheap.
 - Dynamic allocas (non-entry, VLAs, `stacksave`/`stackrestore`): today's
-  semantics, unchanged; never constrained, never folded.
+  semantics, unchanged; out of the object model (no ranges, no `distinct`, no
+  constraints). A comparison of a frame object with a dynamic allocation of
+  the same activation is the permanent cross-class fact of `04` §4.1 item 5
+  (the static frame and the dynamic area are region-disjoint); everything else
+  about them follows the shared model.
 
 ### 2.3.1 The remaining value and instruction forms
 
@@ -404,7 +408,9 @@ optimization is performed.
 
 Everything else is not folded: same-object different offsets are handled by rule
 5 below; `MayOverlap = false` pairs are left to the machine (they may or may not
-co-locate, consistently); wildcards and dynamic allocas are never folded.
+co-locate, consistently); wildcards are never folded, and dynamic allocas only
+by the permanent region-disjointness fact of rule 3 (frame vs the activation's
+dynamic area).
 
 5. **Same-object different constant offsets**: because `o` is one contiguous
    extent, the addresses differ. The mutating fold inserts
