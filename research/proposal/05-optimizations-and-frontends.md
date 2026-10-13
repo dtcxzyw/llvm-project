@@ -22,13 +22,13 @@ Semantics for analyses:
 
 ## 5.2 Alias analysis
 
-For **defined** accesses (both through live tokens):
+For **defined (in-bounds) accesses** (both through live tokens):
 
 - **Different roots: NoAlias.** Suppose both accesses are defined, so both
   instances are live at their accesses. If the accesses could conflict (same
-  bytes, program-order dependence), the two sites would be simultaneously live
+  bytes, program-order dependence), the two roots would be simultaneously live
   at some point → `Overlap` → M1 separates them in every placement → the
-  addresses differ. Co-located roots only occur for `¬Overlap` sites, and then
+  addresses differ. Co-located roots only occur for `¬Overlap` roots, and then
   the reset rule (L3) makes cross-root value flow impossible. So NoAlias is
   sound and matches today's `alloca` behavior.
 - **Same root (including `renew` chains): MayAlias**; ordinary dependence
@@ -49,7 +49,10 @@ already implemented for the layout/certificate.
 - **mem2reg / SROA / LogicalSROA**: sites replace allocas. Promotion deletes
   the site and its scopes (with the usual address-observation precondition for
   observable identity changes); splits produce new sites with fresh scopes;
-  pieces never share one site.
+  pieces never share one site. A site with no uses at all may be deleted by the
+  dedicated cleanup: its resets cannot be observed (no access exists), so the
+  removal is unobservable; generic DCE must keep it while any use remains
+  because the reset is a write.
 - **DSE**: a store through a root is dead as soon as no load through the *same
   root* can read it before the scope ends — cross-root reads are
   reset-separated (L3), so their presence does not keep it alive. Stores before
@@ -73,9 +76,11 @@ already implemented for the layout/certificate.
   in the new function; handles passed across the boundary are foreign
   arguments; the transformation *adds* M3 facts, so it is a refinement (L6).
 - **CoroSplit**: an object whose address lives across a suspend moves to the
-  coroutine frame and leaves the stack model; scopes are rebuilt where opener
-  and accesses land in one function, otherwise dropped and the handle is the
-  address carrier.
+  coroutine frame and leaves the stack model: it becomes a heap-like allocation
+  with allocation-disjointness; its scopes are rebuilt where opener and
+  accesses land in one split function (with valid ends), otherwise dropped and
+  the handle is the address carrier. The splitter must not leave a scope that
+  spans two split functions.
 - **ASan / HWASan / MSan / MTE**: the scope extent is the poison/unpoison
   region; the site is the `frame.local`; instrumentation brackets opener/end.
 - **SelectionDAG / GlobalISel**: sites become frame indices; scope
@@ -88,19 +93,22 @@ already implemented for the layout/certificate.
   in the shared model: no scopes, no `distinct`, disjoint from the static frame
   while live, never merged, never folded (except the permanent cross-class fact
   against frame sites).
-- If a dynamic alloca is promoted to a static site (constant size, moved to the
-  frame), the promotion must:
-  1. give it explicit scopes at each former dynamic-allocation point (the
-     former per-execution storage becomes a `renew`-style reset per execution,
-     or a fresh `frame.local` per point);
-  2. preserve address facts the old code relied on: if the dynamic pointer was
-     address-observed, either keep one site covering all former executions
-     (stable address, no sharing) or mark it `distinct`;
-  3. preserve value semantics: without per-execution scopes, prove
-     write-before-read (the implicit whole-function scope has no reset).
-- A non-entry, constant-size alloca is *not* a site: its per-execution
-  allocation semantics differ (each execution allocates new storage); leave it
-  dynamic or promote it as above.
+- A non-entry, constant-size alloca is *not* a site either: each execution
+  allocates fresh storage, so instances have distinct addresses while the old
+  C/LLVM semantics holds; a site would give all instances one address.
+- A dynamic alloca may be promoted to a site only when **per-instance address
+  identity is not observable**: either its address is never observed, or it is
+  observed only within one instance's lifetime and no two instances are ever
+  compared. Under that condition the promotion:
+  1. gives it explicit scopes at each former dynamic-allocation point (the
+     former per-execution storage becomes a fresh `frame.local`, or a
+     `renew`-style reset per execution if the address must stay stable within a
+     scope);
+  2. preserves value semantics: without per-execution scopes, prove
+     write-before-read (the whole-function scope has no reset).
+  If the address can be observed across instances (the common
+  "address stored in a container" case), the promotion is **not** allowed and
+  the alloca stays dynamic.
 
 ## 5.5 Frontends
 
@@ -136,19 +144,22 @@ merge are `distinct`.
 
 **Swift/ObjC**: ARC cleanups are exit paths with ends; temporaries get sites.
 
-**`structured.alloca` / `parallel_alloca`**: a structured object is a site with
-an opaque size; ranges and renewals work at the base or at `structured.gep`
-offsets only when the byte offset is statically known; interior access stays
-`structured.gep`. Lanes are sites; `distinct` where identity is required.
+**`structured.alloca` / `parallel_alloca`**: a structured object is expressed
+as a site (the `frame.local` surface carries the type/alignment; a structured
+variant of the site instruction carries the opaque layout). It is never a call
+result turned into a site. Interior access stays `structured.gep` and ranges
+work at the base or at statically-known offsets; lanes are sites; `distinct`
+where identity is required.
 
 ## 5.6 Pass port list
 
 Everything that handles `alloca` must understand `frame.local`; everything that
 inspects `llvm.lifetime` loses its task (there are no markers). The exhaustive
-lifetime-surface inventory compiled for the previous design
-(`work/review/frame-memory-effects.md`, 168 sites / 68 files) remains the map
-of affected passes, but the work is *simpler*: there is no call-intrinsic
-attribute/AA modeling, no marker pairing, and no constraint instructions.
+lifetime-surface inventory compiled for an earlier (intrinsic-based) design
+(`work/review/frame-memory-effects.md`, 168 sites / 68 files) remains a map of
+*which passes touch stack locals*, but the intrinsic-attribute, marker-pairing
+and constraint work listed there does not apply: there is no call intrinsic, no
+`frame.separate`, and no access-handle audit.
 
 The classes:
 

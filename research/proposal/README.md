@@ -13,12 +13,13 @@ dynamic instance of a site has the same address — while each execution gets a
 fresh instance token. There is no `alloca`, no separate object value, no
 `lifetime` marker, and no constraint instruction. All static relations the
 compiler uses are **exact**: `Overlap(a,b)` ("some execution has both live")
-is a 4-state product reachability; `LiveAt(s,p)` is the same automaton; nothing
-is approximated, so there is no may-liveness, no conservative over-separation,
-and no fold-created state. A comparison of two distinct sites folds to `false`
-**iff `Overlap` holds**; the same-site case is address arithmetic. Reuse is the
-layout: sites that cannot overlap share bytes, and the opener resets its bytes,
-which is what makes sharing value-safe.
+is a 4-state product reachability; `LiveAt(s,p)` is the same automaton. No
+relation is approximated: there is no conservative over-separation, no
+under-sharing, and no fold-created state. A comparison of two distinct roots
+folds to `false` **iff `Overlap` holds** (and the pointers are in bounds); the
+same-root case is address arithmetic. Reuse is the layout: roots that cannot
+overlap share bytes, and the opener resets its bytes, which is what makes
+sharing value-safe.
 
 ## 1. Frontend needs (unchanged list, new mechanisms)
 
@@ -49,7 +50,8 @@ which is what makes sharing value-safe.
 6. **`distinct`** — monotone site attribute: never co-located with anything.
 7. **Exact relations** — `Overlap(a,b)`: some execution has instances of
    `a`,`b` live simultaneously (4-state product reachability). `LiveAt(s,p)`:
-   every execution reaching `p` has `s` live. No may-facts anywhere.
+   every execution reaching `p` has `s` live. No approximate may-facts
+   anywhere; `Overlap` itself is the exact existential relation.
 8. **Placement** — one `Π` per activation: `Overlap` pairs disjoint (M1),
    `distinct` disjoint from everything (M2), frames/heap/globals disjoint (M3),
    alignment (M4). `renew` addresses are pinned to their operand.
@@ -73,24 +75,24 @@ which is what makes sharing value-safe.
 | Requirement (`research/problem/04` R1–R10, C1–C15) | How SL satisfies it |
 | --- | --- |
 | R1 lifetimes computable/verifiable from IR, no use-walking | scopes are operand-defined instructions; `Overlap`/`LiveAt` are reachability queries on the CFG |
-| R2 non-overlapping may share | layout merges every `¬Overlap` pair; opener resets make sharing value-safe |
+| R2 non-overlapping may share | layout co-locates `¬Overlap` pairs whenever its packing can; the opener resets make sharing value-safe |
 | R3 overlapping must not share | M1 with the **exact** `Overlap`; certificate re-checks |
 | R4 static frame | sites are frame slots; layout allocates them at codegen |
 | R5 inlining does not bloat the stack | scopes clone locally; cross-frame facts are preserved by one scope extension per observed caller site |
 | R6 address semantics consistent, fold iff overlapping | one `Π`; folds are `Overlap`/same-root arithmetic |
 | R7 reliable reuse | the merge condition is exactly `¬Overlap`, recomputed on the final IR, deterministic |
 | R8 EH | ends on cleanup paths; missing ends widen |
-| R9 compatibility | upgrade path for all existing IR (`06`); frontends may migrate one scope at a time |
+| R9 compatibility | upgrade path for all existing IR (`06`); frontends may migrate one storage at a time (V6) |
 | R10 operational semantics | `02` is the stepwise abstract machine; `06` gives the llubi plan |
-| C15 live ranges are values | the handle *is* the live range; instances are fresh; no value carries two ranges |
+| C15 live ranges are values | statically distinct ranges are distinct sites (fresh SSA values); a loop site is one declared range with a fresh token per instance (`01` §1.2) |
 | C1 no future peeking | folds read the current CFG's exact relations only |
 | C2 all observations consistent | one `Π` per activation |
 | C3 prescriptive lifetimes | scopes are the prescription; shrink needs the no-access proof and an unobserved site |
 | C5 coalescing escaped objects | `¬Overlap` sites share regardless of escape |
 | C6 no zapping | address computation is defined on dead handles |
-| C8 dynamic allocas | out of the model, shared semantics (`02` §2.3) |
-| C9 coroutines/setjmp | scopes span/handle suspends; conservative `returns_twice` |
-| C10 sanitizers | scopes are the poison/unpoison brackets |
+| C8 dynamic allocas | out of the model, shared semantics (`02` §2.2 R-DYNALLOCA) |
+| C9 coroutines/setjmp | scopes are rebuilt per split function; `returns_twice` uses synthetic edges and merges nothing |
+| C10 sanitizers | scopes are the poison/unpoison brackets; per-byte shadow over co-located scopes is conservative (best-effort parity with today's marker-based instrumentation) |
 
 ## 4. What this design deletes
 
@@ -108,24 +110,32 @@ which is what makes sharing value-safe.
 ## 5. Decisions on the questions this design has been interrogated with
 
 1. **`Overlap` is exact, not may.** A pair is separated iff some execution has
-   both live; a comparison folds iff that is true. There is no
-   over-approximation, so no provable sharing is lost; the cost is an exact
-   reachability query per candidate pair, cacheable and filtered by a sound
-   may-bitset negative check.
+   both live; a comparison folds iff that is true (and the pointers are in
+   bounds). There is no over-approximation, so no provable sharing is lost;
+   the cost is an exact reachability query per candidate pair, cacheable and
+   filtered by a sound may-bitset negative check. Out-of-bounds derived
+   pointers are not protected by M1 and never fold.
 2. **No implicit lifetimes.** An object with no scope does not exist; the
-   upgrade gives marker-free allocas an explicit entry `frame.local` with no
-   end.
+   upgrade gives marker-free entry allocas an explicit entry `frame.local` with
+   no end. A multi-period observed alloca becomes one whole-function root plus
+   one `renew` per period (the LangRef "second start does not change the
+   address" guarantee).
 3. **No `alloca`.** The storage identity is the site; same-storage nesting is
    `renew`; dead addresses live on the handle; refresh is a new site or a
-   `renew`.
+   `renew`. A renewal never outlives its parent (V4 requires all ancestors live
+   at every use; R-END ends descendants), so a root family is live only inside
+   its root and root-level sharing stays value-safe.
 4. **`frame.end` is not a memory barrier.** Bytes persist; a later opener of a
    co-located site resets them; a load through a dead token is poison.
-5. **Folds are pure.** No instruction is created; read-only analyses may fold.
-6. **Cross-frame facts are structural.** The inliner extends observed caller
-   scopes instead of writing constraints.
+5. **Folds are pure.** No instruction is created; read-only analyses may fold;
+   `distinct` is a fold fact too (against sites and live foreign storage).
+6. **Cross-frame facts are structural.** The inliner uses the reachability
+   closure: if the callee observes any non-callee pointer, every
+   address-observed caller site is extended over the inlined region; no
+   constraints, no per-pair enumeration.
 7. **Dynamic allocas, VLAs, `stacksave`/`stackrestore` are out of the model**
-   and keep the shared semantics; a dynamic alloca promoted to a static one
-   becomes a site with an explicit scope.
+   and keep the shared semantics; a dynamic alloca is promoted to a site only
+   when per-instance address identity is unobservable.
 8. **`distinct` is the only extra-strength declaration** (GC roots, absolute
    allocation identity); everything else is derived from scopes.
 

@@ -39,21 +39,34 @@ frame.end %v
 
 Rules of the surface:
 
-- `frame.local` carries a type and an alignment like `alloca`; it is a scope
-  *opener*, not an entry-time allocation instruction — the storage is allocated
-  in the frame once per activation, the instruction marks where the lifetime
-  begins (it may sit inside a loop, a branch, a landing pad).
+- `frame.local` carries a type, an alignment and an address space like
+  `alloca`; it is a scope *opener*, not an entry-time allocation instruction —
+  the storage is allocated in the frame once per activation, the instruction
+  marks where the lifetime begins (it may sit inside a loop, a branch, a
+  landing pad).
 - `frame.end %p`: `%p` is directly the result of a `frame.local` (no
   `phi`/`select`/`bitcast`/GEP/`freeze`) or `poison`. There may be several ends
   for one site (one per exit path). **A missing end widens**: the instance
-  stays live to function exit.
+  stays live to function exit. An end also ends every live descendant renewal
+  (R-END, `02` §2.2).
 - `renew(%q)`: `%q` is a handle whose token is live (statically: `LiveAt`,
   §1.4), or a constant GEP of such a handle. The new site is nested in `%q`'s
-  storage, its address is `%q`'s address, its extent must fit in `%q`'s scope.
-- `distinct` only on root sites (not on renews: they inherit the storage).
+  storage, its address is `%q`'s address, its extent must fit in `%q`'s scope,
+  and **every use of the renewal — not only its opener — requires all of its
+  ancestors to be definitely live** (V4). A renewal can therefore never
+  outlive its parent.
+- `distinct` only on root sites (renewals inherit the storage: a root that is
+  never co-located with anything pins its whole family).
 - All accesses, captures, `ptrtoint`s and calls use handles. Address
   computations (`getelementptr`, `ptrtoaddr`, `ptrtoint`, `icmp`, `select`,
   `bitcast`, stores of the pointer) are defined on dead handles too.
+
+**C15 (a live range is a value).** Statically distinct live ranges are always
+distinct sites — hence distinct SSA values with fresh provenance. A site
+re-executed by a loop is *one declared range* (one source scope); its dynamic
+instances are distinguished only by their fresh tokens, exactly as a loop
+body's source variable is re-created per iteration. No value ever carries two
+declared ranges.
 
 ## 1.3 The site is the storage identity
 
@@ -74,7 +87,8 @@ chain.
 
 ## 1.4 Exact static relations
 
-There is no may-liveness anywhere in the model. Two exact relations are used:
+There are no approximate may-facts anywhere in the model. Two exact relations
+are used:
 
 ```
 Overlap(a, b):  ∃ an execution with instances of a and b live simultaneously
@@ -107,9 +121,17 @@ re-checked exactly. The prefilter is an optimization; it never produces a fact.
 
 One placement `Π` is chosen per activation, before any instruction:
 
-- **M1** — sites `a ≠ b` with `Overlap(a,b)` have disjoint extents.
-- **M2** — a `distinct` site is disjoint from every other site and from
-  foreign storage classes.
+- **M1 (byte and time)** — two sites whose extents share a byte and that are
+  not ancestor/descendant of each other must not be simultaneously live
+  (`Overlap` false). For root sites this is exactly "`Overlap` pairs have
+  disjoint extents"; for a renewal and another site it follows from
+  the parent chain (a renewal is live only inside its ancestors, V4): if a
+  renewal overlapped another site in time, its root would too, so the roots
+  would be disjoint and the renewal's bytes (inside the root) are disjoint from
+  the other site.
+- **M2** — a `distinct` root is disjoint from every other site and from every
+  **live** foreign allocation (globals, heap, dynamic area). A dead foreign
+  address is unconstrained (language-indeterminate).
 - **M3** — the activation's frame is disjoint from globals, live heap, the
   dynamic-allocation area, and other live activations' frames.
 - **M4** — alignment.
@@ -122,18 +144,21 @@ exactly when M1/M2 force it in all of them. `Overlap` being exact means:
 
 - no pair that can be simultaneously live is ever co-located (correctness);
 - every pair that can never be simultaneously live **may** be co-located, and
-  the layout does co-locate it (no lost reuse).
+  the layout's packing tries to place it there (no conservative relation
+  blocks reuse).
 
 ## 1.6 Sharing is value-safe (the reset rule)
 
 `frame.local` (and `renew`) **resets the bytes of its extent to `undef`** on
 every execution. This is what makes M1 sufficient for value correctness: if
-`¬Overlap(a,b)` and the layout co-locates them, then in any execution at most
-one of the two is live at a time; a read through the live one happens after its
-opener, and any write by the other either happened before that opener (and was
-reset) or happened while the reading site was not yet open (impossible for a
-live reader). No value can flow from a dead site's bytes into a live one's
-read. (`02` §2.7 proves this as Lemma L3.)
+`¬Overlap(a,b)` for two roots and the layout co-locates them, then in any
+execution at most one of the two (and of their families: a renewal is live only
+inside its ancestors, V4) is live at a time; a read through the live root
+happens after its opener (or after a renewal's opener, which also resets the
+read bytes), and any write by the other family either happened before that
+opener (and was reset) or happened while the reading site was not live
+(impossible while it is live). No value can flow from a dead family's bytes
+into a live one's read. (`02` §2.6 L3 proves this.)
 
 ## 1.7 Examples
 

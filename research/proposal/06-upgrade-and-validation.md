@@ -19,48 +19,55 @@ correctness claim.
 
 ## 6.2 `frame-upgrade`
 
-1. **Marker-free `alloca`** → one **entry site** (`frame.local` at the entry
-   block, no end): an explicit whole-function scope. Correct, never merged,
-   never folded. (No implicit lifetime exists in the output.)
+The conversion is per allocation; it never leaves one storage with two
+contradictory prescriptions.
+
+1. **Marker-free, entry-block, constant-size `alloca`** → one **entry site**
+   (`frame.local` at the entry block, no end): an explicit whole-function
+   scope. Correct, never merged, never folded. (No implicit lifetime exists in
+   the output.) An address-*unobserved* alloca may instead get a use-region
+   synthesis (`07`-style): sites covering the uses, with resets.
 2. **Single pair** (`alloca; start; …; end`): the period becomes a site;
    `%r = frame.local` is placed at the start (hoisted to the nearest common
    dominator of the region's uses if the start is conditional — an extension);
    every access inside the region is rewritten to the handle (use closure);
    `frame.end` at the ends. Address-only uses may keep using the handle (same
    address).
-3. **Several pairs / inliner output**: one site per maximal live period. A use
-   reachable from several periods, or a pointer crossing a period boundary
-   (`#95630`), forces the allocation to collapse to **one site** covering all
-   its periods (a widening): delete the intermediate ends, hoist the opener.
-4. **Address uses outside every period** (legacy code may compare the alloca
-   pointer while no marker period is active): keep **one whole-function site**
-   (stable address, no reuse) or mark it `distinct` if the old code relied on
-   distinctness against other objects. This preserves the old single-address
-   behavior where it was observable.
-5. **Old optimized bitcode**: a comparison may already have been folded by a
+3. **Several pairs**: one site per maximal live period **only when the
+   allocation's address is unobserved** (no comparison/`ptrtoint`/capture/store
+   of any derived pointer). If the address is observed — including the LangRef
+   guarantee that a second `lifetime.start` does **not change the address of
+   the object** — the conversion emits **one root site covering the whole
+   function plus a `renew` per period** (each period gets a fresh token and a
+   reset; the root keeps the address stable). This preserves the old
+   single-address behavior exactly where it was observable; the root is live
+   everywhere, so that allocation loses reuse.
+4. **Use reachable from several periods / a pointer crossing a period
+   boundary** (`#95630`): collapse to the whole-function root of step 3 (a
+   widening), regardless of observability.
+5. **Address uses outside every period**: same whole-function root.
+6. **Zero-size allocas** are left in the shared model (`alloca`, no scopes):
+   they have no bytes and no observable identity.
+7. **Dynamic allocas** (runtime size, `stacksave` region, non-entry allocas):
+   markers are dropped; the shared semantics is unchanged. Promotion of a
+   dynamic alloca to a site follows `05` §5.4 and is only allowed when
+   per-instance address identity is unobservable.
+8. **Old optimized bitcode**: a comparison may already have been folded by a
    previous compiler under the old "distinct allocas" assumption, with no
-   observation left in the IR. To reproduce the old assumption where it still
-   matters, the upgrader marks every alloca whose address is **still observed**
-   as `distinct`. **Residue**: an observation already erased by the old
-   compiler cannot be recovered; the alternative (mark *every* alloca
+   observation left in the IR. The upgrader marks every alloca whose address is
+   **still observed** as `distinct`, reproducing the old assumption where it
+   still matters. **Residue**: an observation already erased by the old
+   compiler cannot be recovered; the alternative (mark *every* static alloca
    `distinct`) would preserve old bitcode exactly but delete all reuse for old
    modules; it is rejected. The residue is confined to IR whose constants came
    from an inconsistent model and has no well-defined behavior to preserve.
-6. **Zero-size allocas** are left in the shared model (`alloca`, no scopes):
-   they have no bytes and no observable identity.
-7. **Dynamic allocas** (runtime size, `stacksave` region): markers are dropped;
-   the shared semantics is unchanged.
-8. **Promoted dynamic allocas**: when a dynamic alloca becomes constant-size
-   and static, it becomes a site; `05` §5.4 gives the obligations (explicit
-   per-execution scopes, address facts, value semantics).
 9. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual and
    bitcode IR are converted by the same pipeline pass; `AutoUpgrade`'s per-call
    hooks cannot do the CFG rewriting and are not used.
-10. Crossing/conditional marker shapes need no special widening beyond step 3:
-    the exact relations of the model handle any region shape.
 
-The conversion widens where it must (step 3/4) and never narrows a period
-without the unobserved precondition; no defined access becomes undefined.
+The conversion widens where it must (steps 3–5) and never narrows a period
+without the unobserved precondition; no defined access or address
+observation becomes undefined or changes its value.
 
 ## 6.3 Deprecation
 

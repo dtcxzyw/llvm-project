@@ -4,14 +4,18 @@
 
 ### V1 — sites
 
-- `frame.local T, align A`: `T` has a constant non-zero size (zero-size sites
-  are rejected; they have no observable semantics), `A` a power of two.
+- `frame.local T, align A, addrspace(N)`: `T` has a constant, fixed, non-zero
+  size (scalable/variable-size types are rejected; zero-size sites are
+  rejected: they have no observable semantics), `A` a power of two.
 - A root site is an ordinary instruction anywhere in the function; the frame
   slot it denotes is allocated once per activation by the layout.
 - `distinct` appears only on a root site with non-zero size; it is monotone
-  (passes may add, never clear).
-- All sites of a function live in one address space; `addrspacecast` produces
-  foreign pointers, not sites.
+  (passes may add, never clear). Adding `distinct` is a commitment: the site
+  stops sharing; passes add it only to preserve a guarantee (inlining fallback,
+  storage-class change).
+- Sites in different address spaces are placed independently; folds,
+  `Overlap` and renewals only relate sites of one address space
+  (`addrspacecast` produces foreign pointers).
 - Dynamic allocas (non-constant size, `stacksave` region) are not sites and
   carry no scopes or `distinct`.
 
@@ -44,44 +48,57 @@ prefilter, near-linear in practice.
 ### V4 — renewal
 
 - `renew(%q)`: `%q` is a handle of this function or a constant GEP of one that
-  resolves locally (same shape rule as `02` §1.4); foreign or non-constant
+  resolves locally (same shape rule as `01` §1.2); foreign or non-constant
   operands are rejected.
-- `LiveAt(parent_site, renew_opener)` must hold (exact query): the parent
-  instance is definitely live when the renewal opens.
+- For the renewal site `t`, **every use of `t`'s handle (access, address use,
+  capture, store, return, `frame.end`) must have all ancestors of `t`
+  definitely live**: `LiveAt(ancestor, use)` for every ancestor (exact query).
+  The opener alone is not enough: this is what stops a renewal from outliving
+  its parent.
 - The renewed extent `[off, off+size)` lies inside the parent scope's extent.
-- A `renew` site is nested in its parent scope: its opener is dominated by the
-  parent's opener, and no parent end dominates any of its uses.
+- Two non-nested sites whose extents share a byte must not be simultaneously
+  live (M1): sibling renewals at overlapping bytes must have disjoint live
+  regions (union members), and a renewal may not be live outside its parent.
 
-*Cost*: O(V+E) per renew; the shape check is local.
+*Cost*: O(V+E) per renew per ancestor; the shape check is local.
 
 ### V5 — `distinct` and placement certificate (V7 below)
 
 - A `distinct` site is disjoint from every other site in every placement; the
   layout certificate checks it.
 
-### V6 — no mixed modes
+### V6 — no mixed modes per storage
 
-A module is either legacy (`llvm.lifetime`, converted by `frame-upgrade` before
-the first middle-end pass) or converted. A `frame.local` whose storage still
-has `llvm.lifetime` markers is a verifier error. Legacy IR that is never
-upgraded keeps the old semantics (and its known inconsistencies): compatibility
-window only.
+Mixed modes are allowed only on **different storages**: a legacy alloca with
+`llvm.lifetime` markers and a `frame.local` site may coexist in one module, but
+no storage may carry both. `frame-upgrade` converts the legacy storages (it is
+idempotent and leaves sites untouched), so a frontend can migrate one variable
+at a time; the automatic pipeline insertion means a module that still contains
+markers is converted before the first middle-end pass unless
+`-disable-frame-upgrade` is used, in which case the legacy part keeps today's
+semantics (and today's known inconsistencies).
 
 ### V7 — layout certificate (on demand, `-verify-frame-layout`)
 
-Recompute from the **final IR**, per function:
+The layout pass emits, besides frame indices, the **site → extent assignment**
+it decided (a side table for the certificate; the IR itself is not rewritten).
+The certificate re-checks from the final IR plus that assignment:
 
-1. every pair of root sites whose extents share bytes satisfies
-   `¬Overlap(a,b)` (exact query), and neither is `distinct` against the other;
-2. every `distinct` site is disjoint from all other sites and from foreign
-   classes;
-3. alignment (M4), `renew` containment, and the frame size report.
+1. every pair of sites whose assigned extents share a byte and are not
+   ancestor/descendant satisfies `¬Overlap(a,b)` (exact query);
+2. every `distinct` root is disjoint from all other sites and from every live
+   foreign allocation;
+3. alignment (M4), `renew` containment, and the frame-size report.
 
 M3 (frames vs heap/globals/other activations) is a frame-allocation property,
-checked by the frame allocator, not by this certificate.
+checked by the frame allocator together with the assignment's stack discipline;
+it is not recomputable from one function's IR and is deliberately outside the
+certificate.
 
 *Cost*: O(shared pairs · (V+E)) worst case, with the may-bitset prefilter for
-negative answers.
+negative answers. Queries are cached within a pass; the cache is invalidated
+when the CFG or any scope changes before the next query. No cache lives across
+passes.
 
 ### 3.1.1 What is deliberately not a verifier rule
 
@@ -145,13 +162,14 @@ Properties:
 The inliner (`02` §2.4.5) needs to widen observed caller scopes over the
 inlined region. Implementation:
 
-1. collect the set of caller handles used in the callee body in an
-   address-observing position (comparison, `ptrtoint`/`ptrtoaddr`, capture,
-   store, return);
-2. for each such caller **site**, delete the ends that could execute before the
+1. if the callee body contains any address observation of a pointer that is
+   not one of its own sites, collect **all address-observed caller sites**
+   (`captures(address)` narrows the set);
+2. for each such caller site, delete the ends that could execute before the
    inlined region is finished on some path (deleting an end is an extension),
-   or move the opener earlier if the opener does not dominate the inlined
-   region; the result contains the whole inlined region;
+   so the site contains the whole inlined region. (No opener movement is
+   needed: any handle used in the callee is defined before the call, hence
+   before the inlined region — SSA dominance.)
 3. if a site's ends are inside a loop such that extension would keep it live
    unboundedly, fall back to `distinct` on the cloned callee sites that are
    compared/captured (coarser, always sound).
