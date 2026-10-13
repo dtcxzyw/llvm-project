@@ -5,7 +5,7 @@
 | `05` item | ESC effect |
 | --- | --- |
 | §5.1.1 block-scope reuse | Kept: disjoint declared ranges are merged by the layout. The 4 KiB compression of the example required merging two both-live objects; measured, today's compiler does not produce it either (8200 B in both configurations), and it is unsound under the source rules. |
-| §5.1.2 inlining / loops | Kept: cloned objects and ranges; the layout merges across call sites; no marker synthesis, no degenerate slots. Loops are per-iteration ranges. |
+| §5.1.2 inlining / loops | Kept: cloned objects and ranges; the layout merges across call sites. Ranges are materialized explicitly for clones (an exact IR value, not marker matching) and there are no degenerate slots. Loops are per-iteration ranges. |
 | §5.1.3 Rust MIR | (1) reuse after last use: tight declared ranges; (2) merging live locals: forbidden by the language, not expressed; (3) copy elimination: MemCpyOpt via range extension or unobserved removal. |
 | §5.1.4 C++ temporaries | Enabled: one object + one range per full-expression; the D74094 blocker disappears. |
 | §5.1.5 marker-to-slot mapping | Deleted: no L1–L7, no first-use, no degenerate slots, no depth-limited matching. |
@@ -56,12 +56,15 @@
   constraints (duplicates are idempotent); may extend ends; may not shrink
   without the conditions of 2.6.3.
 - **CoroSplit**: the semantics is the unsplit activation; objects whose address
-  lives across a suspend move to the coroutine frame with their ranges and
-  constraints; address stability follows from `Π`.
+  lives across a suspend move to the coroutine frame and leave the stack model
+  (heap-like, stable address, allocation-disjoint from the resumed frame and
+  other frame allocations); range ops are rebuilt only where opener and
+  accesses land in one split function, otherwise dropped — the relations stay
+  guaranteed structurally (`02` §2.6.7, `05` §5.6).
 - **ASan / HWASan / MSan**: range regions are the poison brackets; a pass that
-  replaces an alloca with a call (`__asan_stack_malloc`) rebases the object
-  (ranges/constraints keep their operands) or declines (2.6.7); the `#157852`
-  poison-vs-trap convention is unchanged.
+  redirects an alloca's physical storage (`__asan_stack_malloc`) keeps the
+  alloca as the model object (the fake stack is a placement detail) or
+  declines (2.6.7); the `#157852` poison-vs-trap convention is unchanged.
 - **SelectionDAG / GlobalISel**: objects become frame indices; ranges emit no
   code (except optional sanitizer poison); the layout pass replaces
   `StackColoring`.
@@ -105,7 +108,7 @@ def int_frame_separate
   `IntrWriteMem + IntrInaccessibleMemOnly` is the `llvm.assume` recipe
   (`memory(inaccessiblemem: write)`): AA answers `NoModRef` for any accessible
   location and DCE keeps the call. It still needs two explicit MemorySSA hooks
-  (`MemorySSA.cpp:1770`, next to `assume`, creates no access; `:288`, next to
+  (`MemorySSA.cpp:1776`, next to `assume`, creates no access; `:293`, next to
   the `assume` clobber check) so it is not modeled as a clobber. It is a
   *fact*, not an access; `MemoryEffects` cannot express it, so a small
   dedicated analysis (`FrameSeparateInfo`) exposes it to BasicAA and to the
@@ -128,9 +131,10 @@ table is `work/review/frame-memory-effects.md`):
   (`MemoryLocation.cpp:220-234`): generalize the existing
   `dyn_cast<AllocaInst>` to `resolve` (`02` §2.2.4), returning
   `MemoryLocation(object, precise(size))` for `frame.range`'s object and
-  `frame.end`'s range value. Every consumer (BasicAA's per-arg refinement,
-  MDA's `GetLocation`, DSE's `getForDest`/`getLocForWrite`, GVN) inherits the
-  precision from here.
+  `frame.end`'s range value. Most consumers (BasicAA's per-arg refinement,
+  GVN's location queries, MemCpyOpt, LICM) inherit their precision from here;
+  the few that build locations themselves are the two hooks below and the DSE
+  terminator.
 - **Two semantic hooks** — MDA's "reached an opener while scanning backwards ⇒
   `MemDepResult::getDef`" (`MemoryDependenceAnalysis.cpp:427-455`, which is
   what makes GVN/NewGVN fold the load to `undef`: `GVN.cpp:1727`,
@@ -147,13 +151,19 @@ table is `work/review/frame-memory-effects.md`):
   CodeGenPrepare, SelectionDAG/FastISel/GlobalISel, …) is a mechanical
   operand-shape port from the lifetime case, listed with file:line in the
   report. Three rules that are *not* mechanical:
+  - The three intrinsics must be **erased at instruction selection** (and by
+    `IntrinsicLowering`): `frame.range`, `frame.end` and `frame.separate`
+    produce no machine code at all (sanitizers optionally lower a range/end
+    into poison/unpoison calls first). A backend that does not recognize them
+    would otherwise emit a call to an undeclared function.
   - `frame.range`/`frame.end` are **clobbering** users (the opposite of the
     `MoveAutoInit.cpp:85` lifetime treatment) and **not deletable**
-    (`Local.cpp:470`, `InstCombineCalls.cpp:3858` may only delete a pair whose
-    range value is unused).
+    (`Local.cpp:470`; `InstCombineCalls.cpp:3858` may only delete a pair whose
+    range value is unused **and** whose object is address-unobserved, because
+    deleting a pair is a shrink, `02` §2.6.4).
   - A range value can **never be re-pointed** (V3): passes that replace an
-    alloca or move markers (`PromoteMemoryToReg.cpp:91`,
-    `SROA.cpp:4141`, `SROA.cpp:1270`, `CoroFrame.cpp:1201`,
+    alloca or move markers (`PromoteMemoryToRegister.cpp:94`,
+    `SROA.cpp:4141`, `SROA.cpp:1270`, `Coroutines/CoroFrame.cpp:1201`,
     `CodeExtractor.cpp:490`, `InferAddressSpaces.cpp:549`,
     `ControlHeightReduction.cpp:1585`, `HWAddressSanitizer.cpp:1354`) must
     either decline or create a fresh object with a fresh range; rewriting the

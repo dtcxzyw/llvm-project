@@ -22,10 +22,16 @@ layout is a function of the final ranges and constraints.
 Computed from range endpoints and the CFG:
 
 - the may-live bit dataflow of `02` §2.2.1 (one pass over the CFG): a point
-  where the object's bits meet is an overlap;
-- **exact**: per pair of range sites, 4-state product reachability:
-  `opener(r2)` reachable from `opener(r1)` avoiding ends of `r1`, or
-  symmetrically, `O(V+E)` per pair.
+  where the object's bits meet is an overlap. This dataflow is **the**
+  definition of `MayOverlap`; layout, folds, the inliner and the V6 certificate
+  all use it and nothing else.
+- A per-pair 4-state product reachability (`opener(r2)` reachable from
+  `opener(r1)` avoiding ends of `r1`, symmetrically, `O(V+E)` per pair) is
+  strictly more precise; it is *not* the model's relation. It can be used for
+  diagnostics ("this pair is separated only because the may-dataflow is
+  conservative"), but a layout or certificate that used it while folds used the
+  dataflow would be inconsistent, so the dataflow stays authoritative
+  everywhere.
 
 The model uses this conservative relation everywhere. The two dossier cases:
 
@@ -42,7 +48,7 @@ Given the final IR:
 
 1. compute `Separate` (M1 ∪ constraints ∪ distinct), per address space;
 2. order objects deterministically (definition order; largest first for
-   packing);
+   packing — size decides, definition order breaks ties);
 3. place each object at the lowest aligned offset whose extent does not overlap
    any already-placed object it must be separated from; non-separated objects
    may overlap partially (packing small dead objects into large ones);
@@ -96,8 +102,9 @@ Properties:
 
 Stack-size properties:
 
-- No marker synthesis, no "degenerate slot" regime, no per-call-site
-  partition/group machinery to maintain.
+- No compiler-invented marker *heuristics*: the ranges the inliner materializes
+  are explicit IR values with exact endpoints, not per-pass marker matching,
+  and there is no "degenerate slot" regime.
 - Cross-call reuse of unobserved objects is free; cross-call reuse of observed,
   disjoint-range objects is restricted by the constraints from step 2 — that is
   the price of preserving the source's forced inequalities.
@@ -120,8 +127,10 @@ Stack-size properties:
   keeps the whole alloca when a `ptrtoint` or `icmp` observes it), so this is a
   porting item, not a new regression; the visible difference is that a split now
   always produces **new objects with their own ranges**, never sub-extent views.
-- **Identity merge**: same condition; the survivor keeps its flags and
-  constraints.
+- **Identity merge**: same conditions as `02` §2.6.4 (both objects
+  address-unobserved, `¬MayOverlap`, equal constant size); the survivor keeps
+  its flags and gains `distinct` if the merged-away object had it; accesses are
+  rewritten at the same constant offsets.
 - **No sub-extent ranges**: lifetimes are per object; pieces of an object that
   need separate lifetimes are separate objects (created by the frontend or by an
   unobserved split). This keeps the range algebra trivial (no intra-object
@@ -133,10 +142,17 @@ Stack-size properties:
 
 An object goes into the coroutine frame iff its **address lives across a
 suspend point**: a range of the object spans the suspend, or a pointer/exposed
-value derived from it is live before the suspend and the object has a live range
-after it. A range spanning a suspend keeps its value, provenance and address
-(`Π` is fixed per activation). This replaces the "presence of `lifetime.end`"
-heuristic (`#88806`) with a syntactic query on the range structure.
+value derived from it is live before the suspend and the object has a live
+range after it. This replaces the "presence of `lifetime.end`" heuristic
+(`#88806`) with a syntactic query on the range structure. Once moved, the
+object **leaves the stack model**: it is a heap-like coroutine-frame
+allocation with a stable address, disjoint from the resumed stack frame (M3)
+and from other live coroutine-frame allocations (allocation disjointness).
+Its range ops are rebuilt only where opener and accesses land in the same
+split function; otherwise they are dropped and the object value is the handle
+(`02` §2.6.7). The relations of dropped constraints remain guaranteed
+structurally by allocation disjointness, which is the same guarantee the
+source's M3 gave.
 
 ## 5.7 Measured cost and first-hand experiments
 
@@ -145,7 +161,7 @@ Run in this checkout (`build/bin/{clang,llc,lli,opt}`; raw logs in
 
 | Example | Today | ESC |
 | --- | --- | --- |
-| `05` §5.1.1 `foo` (`z`,`x`,`y`, 4 KiB each) | **8200 B** with default *and* with `-stackcoloring-lifetime-start-on-first-use=0`; `-no-stack-coloring` gives 12288; coloring merges `z` with the declaration-disjoint `x`, `y` separate | 8192 B (two extents): `z`/`x` disjoint, `x`/`y` declared overlapping |
+| `research/problem/05` §5.1.1 `foo` (`z`,`x`,`y`, 4 KiB each) | **8200 B** with default *and* with `-stackcoloring-lifetime-start-on-first-use=0`; `-no-stack-coloring` gives 12288; coloring merges `z` with the declaration-disjoint `x`, `y` separate | 8192 B (two extents): `z`/`x` disjoint, `x`/`y` declared overlapping |
 | inlined C++ self-assignment | the fold happens in the **inliner** (`CloneAndPruneFunctionInto` → `simplifyInstruction` → `haveNonOverlappingStorage`), with the two ranges fully overlapping and both objects captured | preserved: `MayOverlap` is true, so F6 folds and inserts the constraint; the layout separates the pair; frame unchanged |
 | `#132085` (both reproducers) | exit 1 / clobbered with first-use on; exit 0 / intact with it off (frame 872 B → 1872 B) | 0 / intact, forced by M1 |
 | `#45725` under `instsimplify` / `early-cse` | both fold, producing `f(true); f(false)` | no fold (F7): consistent under every admissible placement |

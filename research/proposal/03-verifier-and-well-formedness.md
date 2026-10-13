@@ -26,9 +26,12 @@
 - The result is `void`. The intrinsic has side effects (an `IntrWriteMem`
   `IntrInaccessibleMemOnly` call, `06` §6.3) so generic DCE keeps it, but it has
   no runtime effect and no positional semantics. A dedicated
-  constraint-canonicalization pass may hoist it to the entry block, sink,
-  duplicate or deduplicate it (dedup by resolved operand pair). Constraints are
-  function-local.
+  constraint-canonicalization pass **hoists** every constraint to the entry
+  block (recreating its operand GEPs there from the object and the constants;
+  if that were not possible the constraint stays where it is) and
+  **deduplicates** constraints with the same resolved operand pair. It never
+  sinks, never deletes the last constraint for a resolved pair, and never
+  changes an operand's resolved pair. Constraints are function-local.
 
 *Cost*: O(1) per call.
 
@@ -36,6 +39,11 @@
 
 - Objects are static allocas (entry block, constant size, not
   `inalloca`/`swifterror`) or `structured.alloca`/`parallel_alloca`.
+- `structured.alloca` counts as an object only when its physical size is
+  statically known and non-zero; an object whose size is not statically known
+  carries no ranges, no `distinct` and no constraints (V3). The byte extent of
+  a `structured.alloca` is opaque to the memory-effect hooks of `06` §6.3.1
+  (sound, imprecise until an explicit size story lands).
 - `distinct` appears only on a static object with a constant non-zero size; it
   is monotone (passes may add, never clear).
 - Dynamic allocas (non-entry, VLAs, `stacksave`/`stackrestore` region) are
@@ -79,12 +87,13 @@ successors; unreachable blocks are ignored, since they cannot execute):
    same object both may-live.
 
 *Detection*: per object, the **subset automaton** over its range sites
-(instruction-level states = the set of sites whose instance is live), which is
-exact and small (an object has 1–3 sites; the block-granularity may-live
-dataflow is the conservative pre-filter). An object with more than 8 sites is
-required to widen to at most 8 (or to the implicit range) — a defined,
-verifier-checkable repair, not an analysis failure. Clause 2 is referred to as
-**V4b** elsewhere in the document set.
+(instruction-level states = the set of live sites), which is exact. Realistic
+frontends produce 1–3 sites; an object with more than 8 sites is a verifier
+**error** with a defined repair performed by the producer (merge the sites into
+one range, or fall back to the implicit whole-function range), not an automatic
+rewrite the verifier cannot do. Clause 2 is referred to as **V4b** elsewhere in
+the document set.
+
 *Repair*: a site that can be re-entered or overlapped must be widened into a
 single range (delete its duplicate openers and the intervening ends, or fall
 back to the implicit whole-function range). Merely dropping an `end` is not a
@@ -121,11 +130,12 @@ inspection of the frame allocator, not by this certificate.
 
 A function may not contain both `llvm.frame.*` and `llvm.lifetime.*`
 instructions on the same object; a module is either converted (`07` §7.2) or
-legacy. Mixing on different objects is allowed while the upgrade runs, but the
-end state after `frame-upgrade` has no markers at all; the verifier rejects a
-`frame.range` whose object still has lifetime markers (the object would have
-two contradictory prescriptions). Legacy IR that never goes through the upgrade
-keeps today's marker semantics (and today's known inconsistencies, `07` §7.1).
+legacy. The verifier **rejects** a `frame.range` whose object still has
+lifetime markers (the object would have two contradictory prescriptions). A
+residual lifetime marker on an object with no `frame.*` instruction in an
+otherwise converted module is only a **warning**: the upgrade drops it. Legacy
+IR that never goes through the upgrade keeps today's marker semantics (and
+today's known inconsistencies, `07` §7.1).
 
 ## 3.2 Verifier error vs dynamic UB
 
@@ -141,7 +151,7 @@ keeps today's marker semantics (and today's known inconsistencies, `07` §7.1).
 | access through the object value of a ranged object | dynamic poison/UB, audited by `-verify-frame-access` (§3.3.8) |
 | a layout violating M1/M2 | layout bug, caught by the V6 certificate; not representable in IR text |
 
-The always-on part of the verifier is local (V1–V5). Checking that every access
+The always-on part of the verifier is local (V1–V7). Checking that every access
 lies inside a live range would need alias analysis and would reject IR that
 passes legitimately produce; that is deliberately dynamic, exactly as
 `lifetime` semantics is today.
@@ -196,9 +206,12 @@ objects would put two live ranges on one storage and violate V4b.
 
 ### 3.3.4 Constraint removal (2.6.5)
 
-A constraint may be removed only with a proof that no surviving use can observe
-the pair's relation. In practice constraints are permanent; the instrumented
-`-verify-frame-folds` reports a folded pair whose covering constraint is gone.
+Constraints are **never removed** while their objects exist; there is no
+"remove with a proof" case. The only transformations that touch them are the
+canonicalizer's hoist and duplicate-dedup (`03` §3.1 V1), neither of which
+drops the last constraint for a resolved pair. The instrumented
+`-verify-frame-folds` reports a folded pair whose covering constraint is gone,
+which can only be a bug.
 
 ### 3.3.5 Inlining (2.6.6)
 
@@ -314,7 +327,8 @@ decision and the checker validates it.
 | V1/V2/V3/V5/V7 | O(1) per instruction; V1/V3 resolution is O(SSA chain) |
 | V4 | per-object subset automaton over its sites (exact, ≤8 sites); may-live dataflow as pre-filter |
 | `Live` may-dataflow | O((V+E)·R/64) words |
-| `MayOverlap` exact | O(V+E) per range-site pair; cheap form is one dataflow |
+| `MayOverlap` (the dataflow of `02` §2.2.2) | one linear dataflow; a per-pair product reachability is diagnostics only (`05` §5.2) |
+| `uses(o)` closure (preconditions, rewrites) | O(SSA chain) per object, conservative through memory |
 | layout | interval/graph packing over M1 ∪ constraints |
 | V6 certificate | recompute `MayOverlap` + compare |
 | `-verify-frame-access` (audit) | O(chain) per access pointer; no AA |

@@ -49,12 +49,16 @@ Rules of thumb:
   (object bases, or constant GEPs) with unique resolution; identical offsets are
   rejected.
 - `frame.separate` is **side-effecting** (generic DCE keeps it) but has **no
-  runtime effect and no positional semantics**: a constraint canonicalization
-  may hoist it to the entry block, sink, duplicate or deduplicate it. Only its
-  existence matters.
-- `frame.range`/`frame.end` carry the memory effects of the lifetime markers
-  they replace (`IntrArgMemOnly`), raised to object-extent precision by the
-  ports enumerated in `06` §6.3.1.
+  runtime effect and no positional semantics**: the constraint canonicalizer
+  hoists it to the entry block (recreating its operand GEPs there),
+  deduplicates identical pairs and never deletes the last constraint for a
+  pair. Only its existence matters. All three intrinsics are erased at
+  instruction selection.
+- `frame.range`/`frame.end` are declared like the lifetime markers they replace
+  (`IntrArgMemOnly`) plus an explicit write effect, so they are never
+  trivially dead; the object-extent precision is supplied by the hooks and
+  ports enumerated in `06` §6.3.1. All three intrinsics are erased at
+  instruction selection.
 
 ## 1.2 What the model guarantees
 
@@ -183,7 +187,7 @@ may promote it, split it or delete it; nothing has to be preserved.
 | Q13 provenance/address split | `icmp`/`ptrtoaddr` see addresses; provenance gates access; exposures snapshot the admitting instances. |
 | Q14 tags/fat pointers | Addresses are `ptrtoaddr` values; non-address bits orthogonal. |
 
-## 1.5 Relation to prior proposals (`06` P1–P13)
+## 1.5 Relation to prior proposals (`research/problem/06` P1–P13)
 
 | Prior | ESC |
 | --- | --- |

@@ -19,7 +19,7 @@ is derived from this list; anything not on it was deleted.
 | **5. Stable addresses inside a scope** | coroutines, GC frames, `withUnsafePointer`, leaked pointers | an object's address is fixed for the activation; a range does not move it |
 | **6. Freedom when the address is never observed** | mem2reg/SROA on ordinary locals; no guarantees needed | no observation → nothing to preserve; splits, merges, promotion, narrowing are free |
 | **7. No surprises** | "don't shrink my scopes" (`#132085`), same result at `-O2` with/without `black_box` | ranges may only be *extended* by transformations; folds are stable because commitments are explicit instructions |
-| **8. Minimal annotation burden** | frontends already emit scopes; they will not manage proofs | ESC has exactly one new instruction, and the compiler emits it itself; frontends may ignore it |
+| **8. Minimal annotation burden** | frontends already emit scopes; they will not manage proofs | ESC has exactly one new instruction, and the compiler emits it itself; a frontend that emits no ranges keeps the semantics (objects stay whole-function live), paying stack size unless `frame-upgrade` can synthesize use-region ranges for its address-unobserved objects (`07` §7.2 step 8) |
 
 Two principles follow, and they are the whole design:
 
@@ -111,7 +111,7 @@ Everything the previous model computed, ESC derives or writes locally:
 
 ## 3. Requirements compliance
 
-| Requirement (AGENTS.md, `04` R1–R10, C1–C15) | How ESC satisfies it |
+| Requirement (AGENTS.md, `research/problem/04` R1–R10, C1–C15) | How ESC satisfies it |
 | --- | --- |
 | R1 lifetimes computable from IR, verifier-enforced | ranges are operand-defined (`frame.end(%r)`), constraints have a local operand shape; no use-walking for lifetimes |
 | R2 non-overlapping may share | the layout merges them |
@@ -180,7 +180,7 @@ Verified first-hand in this checkout (`build/bin/{clang,opt,llc,lli}`):
   and still produces `f(true); f(false)` for the `#45725` function.
 - `lli` on the `#132085` program exits `1` with first-use coloring on and `0`
   with it off: the backend merges declared-overlapping ranges by default.
-- The `05` §5.1.1 `foo` example compiles to **8200 bytes** with the default
+- The `research/problem/05` §5.1.1 `foo` example compiles to **8200 bytes** with the default
   pipeline *and* with `-stackcoloring-lifetime-start-on-first-use=0`; the
   12 KiB→4 KiB compression attributed to first-use does not actually happen.
 - The inlined C++ self-assignment shape has fully overlapping ranges and the

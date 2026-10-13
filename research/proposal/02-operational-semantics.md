@@ -61,6 +61,15 @@ For the **same object** (V4/V4b) the verifier instead uses the exact per-object
 subset automaton over its sites (1–3 sites), because well-formedness must not
 reject a legal program. `Live(r)` (2.2.1) is the same dataflow's per-site bit.
 
+**Consequence for marker-free objects.** An object with no explicit range has
+its bit set at every point, so it `MayOverlap`s every other object that has a
+live range: it is separated from everything, never shares storage, and a
+comparison against it never folds (F7/F9). This is the semantic default a
+frontend may ignore (`01` §1.1), but stack reuse for such objects then comes
+only from the upgrade's synthesis for the address-unobserved ones (`07` §7.2
+step 8) or from a frontend that emits ranges. Measured cost of doing neither:
++0.54 % object-frame bytes on a 646-function corpus (`05` §5.7).
+
 ### 2.2.3 Constraints
 
 Two kinds of `frame.separate` instructions:
@@ -91,13 +100,41 @@ resolve(p) -> { (o, off), ... } | unknown
   p is a bitcast of p'                     -> resolve(p')
   p is a getelementptr / llvm.ptradd of p' with a constant offset k
                                            -> { (o, off+k) | (o,off) ∈ resolve(p') }
+  p is a bitcast of p' (same AS) or a llvm.ptrmask of p' with the constant
+    mask -1                                -> resolve(p')
   p is a phi/select whose every incoming operand resolves
                                            -> the union of the incoming (o,off)
   otherwise                                -> unknown
 ```
 
-It walks SSA def-use chains through casts, constant GEPs, `ptradd` and
-phi/select only, never through memory or calls, so it is O(chain) and local.
+It walks SSA def-use chains through casts, constant GEPs, `ptradd`, identity
+`ptrmask` and phi/select only, never through memory or calls, so it is O(chain)
+and local.
+
+**Resolution vs. finding the uses of an object.** `resolve` answers "which
+object, at which offset" *for the static rules* (constraints, folds, layout,
+the memory-effect anchors of `06` §6.3.1) and deliberately returns `unknown`
+for anything it cannot name exactly. The transformation preconditions ("no
+access in the removed part", "address-unobserved", shrink/split/merge/inline
+rewrites) need a different question — "which instructions can use a pointer of
+object `o`" — and use the **use closure**:
+
+```
+uses(o) = every instruction with an operand in the closure, where the closure
+  starts at {o} and follows *any* derived value: every GEP form (including
+  variable indices), casts, select/phi, freeze, ptrtoint/inttoptr/ptrtoaddr,
+  stores of a closure value, and returns;
+  a call with a closure argument is a *capturing use*; a pointer loaded from
+  memory or computed by an opaque call is an *unknown use*.
+```
+
+An object with an unknown use is treated as observed by every precondition
+(conservative). A rewrite pass that must find accesses to rewrite (upgrade,
+inliner, split) uses the same closure: it either rewrites all discovered
+accesses or falls back to the implicit range (upgrade/inliner) / declines
+(split). Being conservative is always sound here because it only ever *fails*
+the precondition; `resolve` being exact is what keeps the created facts
+(§2.2.3) checkable in O(1).
 
 *Unique resolution* means the set has exactly one element. The rules that need
 an object identity (verifier V1/V3, constraint operands, the layout, the
@@ -236,11 +273,14 @@ accesses are admitted while the caller's instance is live.
   `longjmp` does not execute intervening `end`s. The machine's rule: an instance
   live at the call site stays live across the call; an instance whose opener may
   have executed before the call may also be live after the second return. For
-  the layout this is handled conservatively and totally: in a function that
-  contains a `returns_twice` call site, every range opened before the call is
-  treated as may-live across it, and **no two objects of the function may be
-  merged** (every pair counts as may-overlapping for that activation). V4/V4b
-  are checked under the same assumption. Rare, defined, and cheap.
+  the layout and the fold relations this is handled conservatively and totally:
+  in a function that contains a `returns_twice` call site, every range opened
+  before the call is treated as may-live across it, and **no two objects of the
+  function may be merged** (every pair counts as may-overlapping for that
+  activation). V4 is checked on the normal CFG: a program whose *opener site*
+  can be re-executed by a second return is UB (re-entry, R-RANGE) — well-formed
+  setjmp code opens its ranges after the call or re-opens per iteration. Rare,
+  defined, and cheap.
 - Dynamic allocas (non-entry, VLAs, `stacksave`/`stackrestore`): today's
   semantics, unchanged; never constrained, never folded.
 
@@ -278,6 +318,7 @@ or out of scope; the assignment below is complete for the middle end:
 | `gep`/`ptrtoint`/`ptrtoaddr`/`icmp`/`select`/`bitcast` on any value | defined; the placement's address |
 | `frame.end` on a dead/foreign range | no-op |
 | `frame.range(poison)` | the result is `poison`; nothing is opened, no bytes reset |
+| `undef` operand of `range`/`end`/`separate` | treated exactly as `poison` (result poison / no-op / no-op); the shared model's `undef` rules are not consulted for the stack facts |
 | comparing two pointers of one object | constant offsets decide; instance state is irrelevant |
 | range re-entry, or a range of the same object opened while another is live | UB (V4/V4b reject first) |
 | wildcard access without a live admitting exposure | UB |
@@ -376,23 +417,33 @@ them. `-verify-frame-shrink` re-checks the condition in debug builds.
   objects (frontend or SROA). One object has at most one live range at a time
   (V4b).
 - **Independent split** (replace `%o` by new objects): allowed only when `%o`
-  is **address-unobserved** — no `icmp`/`ptrtoint`/`ptrtoaddr` of a derived
-  pointer, no address-capturing call, no escaping store, and no
-  `frame.separate` operand. The pieces are new objects with fresh ranges; every
-  access of the original must be rewritten to a piece's range (or the pass
-  keeps the object). A constraint counts as an observation; this is what keeps
-  same-object offset folds stable (2.6.1 rule 5).
+  is **address-unobserved** (the use closure of `02` §2.2.4: no
+  `icmp`/`ptrtoint`/`ptrtoaddr` of a derived pointer, no address-capturing
+  call, no escaping store, no `frame.separate` operand, no unknown use). The
+  pieces are **entry-block objects** (V2) cloned from `%o` — a pass that cannot
+  place them there (or cannot rewrite every access of the original, found via
+  the use closure) declines. A constraint counts as an observation; this is
+  what keeps same-object offset folds stable (2.6.1 rule 5).
 - **Identity merge** (RAUW one object into another): allowed only when **both**
-  objects are address-unobserved **and** `¬MayOverlap(o1,o2)`. The second
-  condition concerns accesses, not addresses: merging two objects that may be
-  simultaneously live would put two live ranges on one storage, change what
-  loads observe, and violate V4b. The survivor keeps its `distinct` and
-  constraints; the merged-away object's constraints are rewritten (or are
-  vacuous if the survivor already satisfies them).
+  objects are address-unobserved (`uses` empty of observations) **and**
+  `¬MayOverlap(o1,o2)` **and** the two objects have the same constant size.
+  The second condition concerns accesses, not addresses: merging two objects
+  that may be simultaneously live would put two live ranges on one storage,
+  change what loads observe, and violate V4b. Accesses of the merged-away
+  object are rewritten to the survivor at the same (constant) offsets; the
+  survivor keeps its own `distinct` and gets `distinct` if the merged-away
+  object had it. Because both objects are unobserved, neither is a
+  `frame.separate` operand, so no constraint needs rewriting; if either is,
+  the merge is forbidden.
 - **Deleting an object**: an object that is an operand of a `frame.separate` is
   never unused (the constraint is a use), so it cannot be deleted; the
-  constraint and the object stay. A constraint-free object whose value is unused
-  is deleted with its ranges.
+  constraint and the object stay. An object with **no uses at all** — no
+  accesses, no ranges (their results are uses), no constraints, no address
+  uses — is deleted together with its ranges. Deleting a `frame.range`/
+  `frame.end` pair whose range value is otherwise unused is a **shrink** and
+  must satisfy 2.6.3 (it can only remove a may-live site of an
+  address-unobserved object); the `removeTriviallyEmptyRange` port (`06`
+  §6.3.1) applies this condition.
 
 **Why the preconditions are sound.** Splits and merges *create* objects, and
 the target machine quantifies over more placements of those objects than the
@@ -434,8 +485,11 @@ inlining both are in one frame, so:
   separates the pair**, because that is exactly the relation the layout
   enforces;
 - when the inliner materializes a range for a cloned object that had none, it
-  must rewrite that object's accesses to the new range value (or leave the
-  implicit whole-function range); otherwise defined accesses become poison/UB;
+  must rewrite that object's accesses to the new range value. Materializing
+  such a range is the intended default (it is what gives the layout cross-call
+  reuse and removes the "marker-less always live" cost of `02` §2.2.2);
+  leaving the implicit whole-function range is the sound fallback when the
+  access rewrite cannot be done;
 - when the inliner materializes `byval` storage (or an `sret` return slot)
   as a caller object, it gives that object a range covering the inlined call
   region (or leaves the implicit range). This is what keeps the source's
@@ -444,7 +498,14 @@ inlining both are in one frame, so:
   inlined region and the callee locals live inside it, so the pair is
   `MayOverlap` and M1 enforces the same inequality structurally;
 - ranges live at a return get an `end` on each exit path; if an end cannot be
-  inserted (critical edges, `musttail`), the range stays live (a widening).
+  inserted (critical edges, `musttail`), the range stays live (a widening);
+- **comparisons the inliner cannot justify are not inlinable**: if a callee
+  comparison relates a cloned object to a pointer that does not resolve
+  (2.2.4) to an object of the caller or callee (a raw `inttoptr`, a foreign
+  pointer), no constraint can be written (V1). The inliner then declines the
+  inline of that callee rather than silently dropping a source inequality.
+  The enumeration is by construction only over the callee's comparisons and
+  compared/captured pairs, never over all object pairs.
 
 Insertion details:
 
@@ -481,13 +542,23 @@ set.
   constraints covering every comparison the old class justified). `distinct` is
   the conservative choice; it costs reuse for converted objects only.
 - **Coroutine splitting**: the semantics is defined on the unsplit activation;
-  CoroSplit must preserve it — an object whose address lives across a suspend is
-  materialized in the coroutine frame, its ranges and constraints move with it,
-  and address stability across the suspend is guaranteed by `Π` (`05` §5.6).
-- **Sanitizers / SafeStack replacing an alloca with a call**
-  (`__asan_stack_malloc` etc.): the replacement storage becomes the object;
-  ranges and constraints keep their operands, or the pass declines and keeps the
-  alloca. A pass may not silently drop a constraint.
+  CoroSplit must preserve it. An object whose address lives across a suspend
+  moves into the coroutine frame and **leaves the stack model**: its storage is
+  now a coroutine-frame (heap-like) allocation, so V2/V3 no longer apply to it;
+  it keeps a stable address, is disjoint from the resumed stack frame (M3) and
+  from every other live coroutine-frame allocation (allocation disjointness),
+  so the relations the source's constraints expressed hold structurally. Its
+  range ops are rebuilt only where the opener and the accesses land in the same
+  split function; otherwise they are dropped (the object is heap-like and the
+  object value is the handle) and the source inequalities remain guaranteed by
+  the allocation-disjointness fact (`05` §5.6).
+- **Sanitizers / SafeStack replacing an alloca's storage**
+  (`__asan_stack_malloc` etc.): the pass may redirect the *physical* storage,
+  but the model object stays the alloca (it keeps its address identity,
+  ranges and constraints; ASan's fake stack is a placement detail outside the
+  model), or the pass declines and keeps the alloca. A pass may not silently
+  drop a constraint, and a replacement storage may not be introduced as a new
+  model object (V2).
 
 ## 2.7 Constraint creation, in one place
 

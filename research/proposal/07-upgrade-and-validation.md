@@ -65,9 +65,11 @@ a tool that consumes IR without it is out of the model's scope by construction.
    by an inconsistent model — there was no well-defined behavior to preserve
    there anyway — and new frontends do not produce it.
 6. **Zero-size allocas** keep no ranges and no `distinct` ("may not be unique").
-7. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual IR goes
-   through the `frame-upgrade` pipeline pass; bitcode goes through the
-   reader hook (`AutoUpgrade`), which runs the same conversion.
+7. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual and
+   bitcode IR are both converted by the `frame-upgrade` **pipeline pass**: the
+   reader only records "this module is legacy" in a module flag. `AutoUpgrade`'s
+   per-call hooks cannot do the dominance/CFG rewriting of steps 2–5 and 8, so
+   they are not used for this conversion.
 8. **Use-region synthesis for marker-free, address-unobserved allocas.** The
    current backend starts a marker-free slot's lifetime at its first use
    (`StackColoring.cpp:604`, the first-use scheme) and merges it with anything
@@ -95,8 +97,11 @@ churn.
 ## 7.3 Deprecation
 
 - `llvm.lifetime.start/end` keep parsing; a deprecation note replaces their
-  semantics; the verifier warns on residual markers in non-legacy modules.
-- `AutoUpgrade` runs the same conversion for old bitcode; it is total.
+  semantics. A `frame.range` on an object that still has lifetime markers is a
+  verifier error (V7); a residual marker with no `frame.*` use on its object in
+  a converted module is a warning (the upgrade drops it).
+- The same automatically inserted `frame-upgrade` pass converts old bitcode;
+  the reader only flags the module. The conversion is total.
 - Out-of-tree producers emitting `alloca` (+ markers) keep working; producers
   emitting no markers keep working unchanged (implicit ranges; unobserved
   objects get the step-8 synthesis).
@@ -144,8 +149,9 @@ The machine of `02` is the deliverable and `llubi` is the implementation target:
    uniquely, a fold whose arms disagree, and an object-value access to a ranged
    object are all reportable with the instruction that caused them.
 
-llubi test programs: every reproduction of `03` (A1–A7, B1–B5, C1–C6, D1–D4)
-under canonical and enumerating placements — no two observations may disagree;
+llubi test programs: every reproduction of `research/problem/03` (A1–A7,
+B1–B5, C1–C6, D1–D4) under canonical and enumerating placements — no two
+observations may disagree;
 `#169361` (fold + assume + dead overlap); `#230810` (exposed provenance across
 a refresh); stale loads/stores; same-object stale-vs-fresh comparisons
 (`icmp eq` of two instances of one object at equal offsets is `true`, while the

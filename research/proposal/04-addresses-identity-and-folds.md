@@ -104,9 +104,11 @@ channel (`icmp`, `ptrtoint`, `ptrtoaddr`, integer arithmetic, `memcmp`, opaque
 callees, repeated evaluation) reads it, so repeated observations agree.
 
 **L2 (constraints are permanent).** `frame.separate` is side-effecting, never
-removed by simplification, and has no positional semantics; cloning, hoisting,
-sinking and deduplication preserve it. `distinct` is monotone. Hence every fold
-performed by F2/F6 keeps its justification forever.
+removed by simplification, and has no positional semantics; cloning, hoisting
+and duplicate-deduplication preserve at least one constraint for every resolved
+pair (the canonicalizer never sinks one, never deletes the last one, `03` V1).
+`distinct` is monotone. Hence every fold performed by F2/F6 keeps its
+justification forever.
 
 **L3 (folds read or write only explicit facts).** F1/F3/F4/F5 read; F2/F6 write
 one instruction. There is no hidden state, no marker to move, no partition to
@@ -130,8 +132,9 @@ the split is blocked while the constraint exists.
 
 **L6 (inlining).** Constraints clone with their operands; the cross-frame rule
 (2.6.6) adds constraints where inlining would otherwise make a forced
-inequality co-locatable. This is the only pass obligation that can be violated
-without an immediate local symptom, so it has a debug checker (§3.5).
+inequality co-locatable. This rule and the access-handle rule of `03` §3.3.8
+are the two obligations whose violation leaves no immediate local symptom in
+the IR that remains, so both have instrumented checkers (`03` §3.5).
 
 **L7 (splits and merges create no new observations).** An object may be split
 or merged only while address-unobserved. No transformation introduces a new
@@ -167,7 +170,7 @@ local; nothing an optimizer does later can weaken it.
 comparisons cannot disagree: there is one placement, and every fold is justified
 by a constraint the placement must respect.
 
-## 4.5 The catalogue of `03`, class by class
+## 4.5 The catalogue of `research/problem/03`, class by class
 
 | Class / item | ESC outcome |
 | --- | --- |

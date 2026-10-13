@@ -241,6 +241,18 @@ and the decision is part of the design, not a TODO.
     explicit range, stable under every later transformation. An
     address-observed marker-free alloca keeps the implicit whole-function
     range.
+19. **Resolution and use discovery are two different functions.** `resolve`
+    (`02` §2.2.4) is the exact, syntactic "which object, which offset" used by
+    constraints, folds, the layout and the memory-effect anchors; the *use
+    closure* is a deliberately conservative "which instructions can touch this
+    object" used only by transformation preconditions and access rewrites
+    (through memory ⇒ unknown ⇒ precondition fails). Mixing them would either
+    make the verifier need alias analysis or let a rewrite miss accesses.
+20. **Coroutine-frame and sanitizer storage leave the model cleanly.** An
+    object moved to the coroutine frame is heap-like: stable address,
+    allocation-disjoint, range ops rebuilt or dropped, source inequalities kept
+    structurally. ASan's fake stack keeps the alloca as the model object (the
+    redirection is placement); no pass mints a model object from a call result.
 
 ## 8.3 Comparison with the candidate designs
 
@@ -278,7 +290,8 @@ is a sound pessimization with a stated bound.
    Bounded by observed pairs per call site; `captures(address)` narrows it.
 4. **Frontends own their range precision.** The model does not shrink declared
    ranges of observed objects; objects with no ranges keep the implicit
-   whole-range behavior.
+   whole-range behavior (with the `frame-upgrade` step-8 synthesis for the
+   address-unobserved ones, so marker-free IR keeps its frame size).
 5. **`MayOverlap` is conservative** (may-live dataflow): some pairs that are
    never dynamically co-live are still separated, costing stack, never
    correctness.
