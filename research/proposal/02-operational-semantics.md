@@ -97,11 +97,10 @@ resolve(p) -> { (o, off), ... } | unknown
   p is an object declaration (alloca / structured.alloca / parallel_alloca
     lane)                                  -> { (o, 0) }
   p is the result of frame.range(o)        -> { (o, 0) }
-  p is a bitcast of p'                     -> resolve(p')
-  p is a getelementptr / llvm.ptradd of p' with a constant offset k
-                                           -> { (o, off+k) | (o,off) ∈ resolve(p') }
   p is a bitcast of p' (same AS) or a llvm.ptrmask of p' with the constant
     mask -1                                -> resolve(p')
+  p is a getelementptr / llvm.ptradd of p' with a constant offset k
+                                           -> { (o, off+k) | (o,off) ∈ resolve(p') }
   p is a phi/select whose every incoming operand resolves
                                            -> the union of the incoming (o,off)
   otherwise                                -> unknown
