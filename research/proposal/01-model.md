@@ -87,35 +87,37 @@ chain.
 
 ## 1.4 Exact static relations
 
-There are no approximate may-facts anywhere in the model. Two exact relations
-are used:
+There are no approximate may-facts anywhere in the model. All relations are
+computed from **one 3-state reachability per site**:
+
+For a site `s`, label every instruction `q` with the states in which `q` is
+reachable from function entry (state `0` = `s` not yet opened, `1` = open,
+`2` = ended; the opener does `0→1`, any `frame.end` of `s` does `1→2`; with
+re-entry forbidden by V3, `2` is terminal for `s`):
 
 ```
-Overlap(a, b):  ∃ an execution with instances of a and b live simultaneously
-LiveAt(s, p):   every execution reaching instruction p has an instance of s live
+Live(s)      = { q | q is reachable in state 1 }
+LiveAt(s,p)  ⇔ p is reachable only in state 1        (all executions of p have s live)
+Overlap(a,b) ⇔ opener(b) ∈ Live(a) ∨ opener(a) ∈ Live(b)
+Reentry(s)   ⇔ opener(s) is reachable in state 1     (forbidden)
 ```
 
-Both are decided on the CFG by the same construction: the **product automaton**
-with one bit per site (`0` = no live instance, `1` = live), transitioning on
+All four are **exact**:
 
-- the site's opener: bit := 1 (a second opener with bit 1 is **re-entry**,
-  forbidden — §3);
-- an `frame.end` of the site: bit := 0.
+- if some execution has both live at a point `t`, then along that path the
+  later of the two openers occurs while the other is already open and has not
+  ended before `t` (one contiguous interval per instance), so it lies in the
+  other's `Live` set; conversely, the witnessing path makes both live at that
+  opener;
+- `LiveAt` is exactly "every path to `p` has `s` open": with several ends,
+  "no end dominates `p`" is not sufficient (two ends on exclusive branches can
+  both reach `p`); the 3-state reachability is exact;
+- one opener per site and no re-entry make each instance a contiguous interval,
+  which is what the characterization above relies on.
 
-- `Overlap(a,b)`: the state `(1,1)` is reachable in the 2-site product.
-- `LiveAt(s,p)`: `p` is reachable in the 1-site product only with bit 1
-  (equivalently: `p` is reachable with bit 1, and `p` is not reachable after a
-  visit to bit 1 followed by an end).
-- `Reentry(s)`: the opener of `s` is reachable with bit 1.
-
-The construction is exact (it follows a single execution path and both sites'
-states on that path), compiled once per function; queries are answered from
-the reachable-state sets or, for a single pair, in O(V+E).
-
-*Implementation note:* a plain may-live bitset dataflow is a **sound negative
-prefilter** — if the bits of `a` and `b` never meet at any point, then no
-execution can have both live, so `Overlap(a,b)` is false. Positive results are
-re-checked exactly. The prefilter is an optimization; it never produces a fact.
+**Cost**: one 3-state BFS per site, `O(V+E)` each, `O(n·(V+E))` per function
+and `O(n·V/64)` words of bitsets; after that every query is `O(1)`. No use
+walking, no per-pair products.
 
 ## 1.5 Placement
 

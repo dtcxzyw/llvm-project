@@ -13,13 +13,13 @@ dynamic instance of a site has the same address — while each execution gets a
 fresh instance token. There is no `alloca`, no separate object value, no
 `lifetime` marker, and no constraint instruction. All static relations the
 compiler uses are **exact**: `Overlap(a,b)` ("some execution has both live")
-is a 4-state product reachability; `LiveAt(s,p)` is the same automaton. No
-relation is approximated: there is no conservative over-separation, no
-under-sharing, and no fold-created state. A comparison of two distinct roots
-folds to `false` **iff `Overlap` holds** (and the pointers are in bounds); the
-same-root case is address arithmetic. Reuse is the layout: roots that cannot
-overlap share bytes, and the opener resets its bytes, which is what makes
-sharing value-safe.
+is decided by one 3-state reachability per site; `LiveAt(s,p)` uses the same
+automaton. No relation is approximated: there is no conservative
+over-separation, no under-sharing, and no fold-created state. A comparison of
+two distinct roots folds to `false` **iff `Overlap` holds** (and the pointers
+are in bounds); the same-root case is address arithmetic. Reuse is the layout:
+roots that cannot overlap share bytes, and the opener resets its bytes, which
+is what makes sharing value-safe.
 
 ## 1. Frontend needs (unchanged list, new mechanisms)
 
@@ -49,8 +49,9 @@ sharing value-safe.
    starts nested in `%q`'s scope; resets its bytes.
 6. **`distinct`** — monotone site attribute: never co-located with anything.
 7. **Exact relations** — `Overlap(a,b)`: some execution has instances of
-   `a`,`b` live simultaneously (4-state product reachability). `LiveAt(s,p)`:
-   every execution reaching `p` has `s` live. No approximate may-facts
+   `a`,`b` live simultaneously; `LiveAt(s,p)`: every execution reaching `p`
+   has `s` live. Both are decided by one 3-state reachability per site
+   (`O(n·(V+E))` per function, `O(1)` queries). No approximate may-facts
    anywhere; `Overlap` itself is the exact existential relation.
 8. **Placement** — one `Π` per activation: `Overlap` pairs disjoint (M1),
    `distinct` disjoint from everything (M2), frames/heap/globals disjoint (M3),
@@ -102,7 +103,7 @@ sharing value-safe.
 | `llvm.lifetime` | replaced by `frame.end`; missing ends widen |
 | the object/range split | the handle is the range; address-only uses stay on the handle |
 | `frame.separate` / fold-created tags | folds are exact facts; no state is written |
-| may-live analysis (`MayOverlap`) | exact `Overlap`; the bitset survives only as an optional negative prefilter |
+| may-live analysis (`MayOverlap`) | exact `Overlap`, decided by one 3-state reachability per site; no approximate may-facts |
 | implicit whole-function lifetimes | every site has an explicit scope; marker-free IR upgrades to an explicit entry scope |
 | fold-relevance gates, commit passes, partitions | nothing to commit: the layout reads exact relations |
 | sub-extents | atomic sites; `renew` covers same-address nesting |
@@ -112,8 +113,8 @@ sharing value-safe.
 1. **`Overlap` is exact, not may.** A pair is separated iff some execution has
    both live; a comparison folds iff that is true (and the pointers are in
    bounds). There is no over-approximation, so no provable sharing is lost;
-   the cost is an exact reachability query per candidate pair, cacheable and
-   filtered by a sound may-bitset negative check. Out-of-bounds derived
+   the relation is computed by one 3-state reachability per site
+   (`O(n·(V+E))` per function, `O(1)` per query). Out-of-bounds derived
    pointers are not protected by M1 and never fold.
 2. **No implicit lifetimes.** An object with no scope does not exist; the
    upgrade gives marker-free entry allocas an explicit entry `frame.local` with

@@ -33,17 +33,17 @@
 
 ### V3 — one live instance per site (re-entry)
 
-Using the 1-site product automaton of `01` §1.4:
+Using the per-site 3-state reachability of `01` §1.4:
 
-- the opener of a site is not reachable while the site is live
+- the opener of a site is not reachable in state 1
   (`Reentry(s) = false`);
 - consequently at most one instance of a site is live at any time.
 
-*Repair*: insert missing ends on paths that re-enter (or widen the scope to a
-region that cannot be re-entered). The verifier never rewrites IR itself.
+*Repair*: insert missing ends on paths that re-enter, or extend the scope so
+that it is entered once (hoist the opener above the loop and delete the
+in-loop ends — an extension). The verifier never rewrites IR itself.
 
-*Cost*: O(V+E) per site, O((V+E)·sites) per function; with the may-bitset
-prefilter, near-linear in practice.
+*Cost*: O(V+E) per site, O(n·(V+E)) per function; queries O(1) afterwards.
 
 ### V4 — renewal
 
@@ -95,10 +95,10 @@ checked by the frame allocator together with the assignment's stack discipline;
 it is not recomputable from one function's IR and is deliberately outside the
 certificate.
 
-*Cost*: O(shared pairs · (V+E)) worst case, with the may-bitset prefilter for
-negative answers. Queries are cached within a pass; the cache is invalidated
-when the CFG or any scope changes before the next query. No cache lives across
-passes.
+*Cost*: O(shared pairs) after the per-site reachability sets are computed,
+each check being an O(1) bitset test. The sets are computed once per function
+(the `Live`/state bitsets of `01` §1.4) and invalidated when the CFG or any
+scope changes; no cache lives across passes.
 
 ### 3.1.1 What is deliberately not a verifier rule
 
@@ -113,20 +113,23 @@ passes.
 
 ## 3.2 Structure checks and their cost
 
+`n` = number of sites in the function, `V`/`E` the CFG. One 3-state reachability
+per site (`01` §1.4) gives the `Live` and state bitsets:
+
 | Check | Cost |
 | --- | --- |
 | V1/V2/V5/V6 shapes | O(1) per instruction |
-| V3 re-entry | 1-site product, O(V+E) per site; bitset prefilter |
-| V4 renewal | O(V+E) per renew + local GEP resolution |
-| `Overlap(a,b)` | 2-site product, O(V+E) per queried pair, cached per function |
-| `LiveAt(s,p)` | 1-site product, cacheable as `live` state sets per point |
-| V7 certificate | O(shared pairs · (V+E)) |
-| layout | greedy packing with `Overlap` queries on candidates |
+| V3 re-entry | O(1) per site from its state bitsets |
+| V4 renewal | O(1) per use from the ancestors' state bitsets + local resolution |
+| `Overlap(a,b)` | O(1) bitset test after the O(n·(V+E)) precomputation |
+| `LiveAt(s,p)` | O(1) bitset test |
+| V7 certificate | O(shared pairs) tests (plus the precomputation) |
+| layout | greedy packing: O(n²/64) bitset word operations + the precomputation |
 
-The may-live bitset (one forward dataflow, O((V+E)·sites/64)) is used only as a
-**negative prefilter**: if the bits of two sites never meet, `Overlap` is
-false. Positive candidates run the exact product. No may fact is ever used as
-a fact.
+The precomputation is one 3-state BFS per site, O(n·(V+E)) time and
+O(n·V/64) words of memory, computed once per function when the first query is
+made; the pass manager's analysis invalidation governs its lifetime. There is
+no per-pair product and no use-walking.
 
 ## 3.3 Layout
 

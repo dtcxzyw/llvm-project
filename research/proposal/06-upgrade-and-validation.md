@@ -91,8 +91,8 @@ rules; SL adds:
    placements satisfying M1/M2/M3/M4 for small programs); run the catalogue
    under both and check that no execution observes two different values for one
    relation.
-3. **Exact relations**: `Overlap`/`LiveAt` are computed by the same product
-   construction as the model; the enumerating mode cross-checks that no
+3. **Exact relations**: `Overlap`/`LiveAt` are computed by the per-site
+   3-state reachability of `01` §1.4; the enumerating mode cross-checks that no
    placement co-locates an `Overlap` pair (M1) and that all folding rules hold.
 4. **Access rules**: token liveness, extent bounds, `renew` operands, wildcard
    exposures (`ptrtoint` snapshot / `inttoptr`).
@@ -137,7 +137,7 @@ was false before inlining stays false); a mutant pass that co-locates an
 | --- | --- |
 | the measured 7zip fold survives | inlined self-assignment shapes; branch/code-size deltas |
 | no stack regression | frame sizes over llvm-test-suite at `-O2`/`-Os`; the 8200 B `foo` anchor; the first-hand 646-function corpus scripts (`work/review/esc_corpus.py` and friends) must be re-run for the exact relation, which can only share *more* than the previous may relation |
-| no compile-time regression | `-ftime-report` for upgrade/layout and the exact `Overlap` queries (with the bitset prefilter) |
+| no compile-time regression | `-ftime-report` for upgrade/layout and the per-site reachability (`O(n·(V+E))` per function, `O(1)` queries) |
 | reuse quality | bytes per function, number of sites, number of co-located `¬Overlap` pairs |
 | correctness | llubi enumerating mode over the catalogue; the mutant co-location pass must be caught |
 | sanitizers | ASan/HWASan/MSan runs; `-fsanitize-address-use-after-scope` |
