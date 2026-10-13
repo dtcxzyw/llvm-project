@@ -65,9 +65,11 @@ already implemented for the layout/certificate.
   `frame.end` creates no access. Walkers stop at the opener for aliasing
   locations; the layout/`Overlap` relation supplies NoAlias between roots.
 - **LICM / loop transforms**: an opener inside a loop is a def in the loop; a
-  store cannot leave a scope (UB); cloned iterations get `renew` scopes if the
-  transformation materializes per-iteration lifetimes. Re-entry is
-  verifier-checked, so clones must come with ends.
+  store cannot leave a scope (UB). **Cloning or duplicating a site changes its
+  identity**, so an unrolled/versioned copy must preserve address relations:
+  keep one site with ends per clone, or hoist a root and use `renew` per clone
+  (same address), unless the site is address-unobserved (`02` §2.4.6).
+  Re-entry is verifier-checked, so clones must come with ends.
 - **MemCpyOpt**: extension is always sound; shrinking requires the unobserved
   precondition; call-slot rewrites pass handles; the result of an elimination
   that needs a lifetime at a call site uses `renew`.

@@ -253,7 +253,14 @@ observations keep the site observed. The stability argument is Lemma L4.
 
 - **Late-created sites** (unrolling, SROA pieces, promotion of dynamic
   allocas): created with explicit scopes at their region; accesses rewritten to
-  the handle.
+  the handle. **Cloning a site creates a new identity**: a transformation that
+  duplicates a site (loop unrolling, versioning, block duplication,
+  JumpThreading) must preserve the source's address relations. If the site's
+  address or the equality of its instances is observable, the transformation
+  keeps **one** site (with extra ends per clone) or hoists a root and opens a
+  `renew` per clone — `renew` keeps the address. If the site is
+  address-unobserved, cloning into independent sites is fine (the layout may
+  still co-locate them).
 - **Storage-class changes** (heap-to-stack, byval materialization): a pass that
   changes the class of storage must preserve the permanent cross-class facts
   the old class justified: give the resulting site `distinct` or ensure the new
