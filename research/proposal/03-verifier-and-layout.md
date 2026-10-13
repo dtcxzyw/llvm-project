@@ -1,265 +1,192 @@
-# 03 — Verifier, Structure Checks, and Layout
+# 03 — Verification and Layout
 
-## 3.1 Verifier rules
+This document specifies what the verifier checks, the algorithms by which the
+checks are computed, how the layout decides which sites share storage, and how
+the certificate re-checks that decision. All algorithms are stated for an
+arbitrary control-flow graph; none of them assumes that scopes are nested, that
+a scope has a single exit, or that the graph is reducible.
 
-### V1 — sites
+## 3.1 The verifier rules
 
-- `frame.local T, align A, addrspace(N)`: `T` has a constant, fixed, non-zero
-  size (scalable/variable-size types are rejected; zero-size sites are
-  rejected: they have no observable semantics), `A` a power of two.
-- A root site is an ordinary instruction anywhere in the function; the frame
-  slot it denotes is allocated once per activation by the layout.
-- `distinct` appears only on a root site with non-zero size; it is monotone
-  (passes may add, never clear). Adding `distinct` is a commitment: the site
-  stops sharing; passes add it only to preserve a guarantee (inlining fallback,
-  storage-class change).
-- Sites in different address spaces are placed independently; folds,
-  `Overlap` and renewals only relate sites of one address space
-  (`addrspacecast` produces foreign pointers).
-- Dynamic allocas (non-constant size, `stacksave` region) are not sites and
-  carry no scopes or `distinct`.
+### V1, sites
 
-*Cost*: O(1) each.
+A `frame.local` instruction must carry a type with a fixed, non-zero size, a
+power-of-two alignment and a valid address space. `distinct` may appear only on
+a root site with such a type, and it is monotone: a pass may add it, never
+clear it. Adding `distinct` is a commitment, because the site stops sharing,
+so a pass adds it only to preserve a guarantee. Sites of different address
+spaces are placed independently and are never related by scope overlap, value
+conflicts or renewals.
 
-### V2 — ends
+### V2, ends
 
-- `frame.end %p`: `%p` is directly the result of a `frame.local`, or `poison`.
-  No `phi`, `select`, `bitcast`, GEP or `freeze`; a pass that cannot keep the
-  shape clones or drops the scope instead of re-pointing it.
-- Several ends per site are allowed (one per exit path). Missing ends widen
-  the instance to function exit (sound).
+The operand of `frame.end` must be exactly the result of a `frame.local`, or
+`poison`. A `phi`, `select`, `bitcast`, GEP or `freeze` is rejected, because
+the end must identify one scope. Several ends for one site are allowed; a
+missing end widens the scope to the function exit and is always well formed.
 
-*Cost*: O(1) each.
+### V3, one live instance per site
 
-### V3 — one live instance per site (re-entry)
+The opener of a site must not be reachable in state `1` of the site's own
+three-state reachability. This is the re-entry condition of `01` section 1.3.
+When it is violated, the producer must repair the program by adding the missing
+ends on the re-entering paths, or by extending the scope so that it is entered
+only once, for example by hoisting the opener above a loop and deleting the
+ends inside it. The verifier itself never rewrites IR.
 
-Using the per-site 3-state reachability of `01` §1.4:
+### V4, renewals
 
-- the opener of a site is not reachable in state 1
-  (`Reentry(s) = false`);
-- consequently at most one instance of a site is live at any time.
+The operand of `renew` must be a handle of this function or a constant GEP of
+one that resolves locally. For every use of the renewal, not just its opener,
+every ancestor site must be definitely live, which is checked with the exact
+`LiveAt` relation of `01` section 1.3. The renewed extent must lie inside the
+parent's extent, and two non-nested sites whose extents share a byte must not
+have overlapping scopes, which is the placement rule restated as a structural
+condition.
 
-*Repair*: insert missing ends on paths that re-enter, or extend the scope so
-that it is entered once (hoist the opener above the loop and delete the
-in-loop ends — an extension). The verifier never rewrites IR itself.
+### V5, distinct and the layout certificate
 
-*Cost*: O(V+E) per site, O(n·(V+E)) per function; queries O(1) afterwards.
+A `distinct` site must be disjoint from every other site in the emitted layout;
+the certificate in section 3.3 checks this.
 
-### V4 — renewal
+### V6, no mixed modes per storage
 
-- `renew(%q)`: `%q` is a handle of this function or a constant GEP of one that
-  resolves locally (same shape rule as `01` §1.2); foreign or non-constant
-  operands are rejected.
-- For the renewal site `t`, **every use of `t`'s handle (access, address use,
-  capture, store, return, `frame.end`) must have all ancestors of `t`
-  definitely live**: `LiveAt(ancestor, use)` for every ancestor (exact query).
-  The opener alone is not enough: this is what stops a renewal from outliving
-  its parent.
-- The renewed extent `[off, off+size)` lies inside the parent scope's extent.
-- Two non-nested sites whose extents share a byte must not be simultaneously
-  live (M1): sibling renewals at overlapping bytes must have disjoint live
-  regions (union members), and a renewal may not be live outside its parent.
+A storage may be described either by legacy `llvm.lifetime` markers or by a
+site, never by both. Different storages in one module may use different modes,
+which lets a frontend migrate one variable at a time; `frame-upgrade` converts
+the legacy storages and leaves the sites alone. A module that still contains
+markers is converted before the first middle-end pass unless the conversion is
+explicitly disabled, in which case the legacy part keeps today's semantics.
 
-*Cost*: O(V+E) per renew per ancestor; the shape check is local.
+## 3.2 The general verification algorithm
 
-### V5 — `distinct` and placement certificate (V7 below)
+The algorithm makes no structural assumption. It uses three passes.
 
-- A `distinct` site is disjoint from every other site in every placement; the
-  layout certificate checks it.
+### Pass 1, linear scan
 
-### V6 — no mixed modes per storage
+Walk every instruction once. Collect the sites, their ends and their renewals.
+Check every shape rule of section 3.1, all of which are local. Record, for each
+site, the list of renewal uses whose ancestor chain contains it; those are the
+`LiveAt` queries that the next pass must answer. The cost of this pass is
+linear in the number of instructions.
 
-Mixed modes are allowed only on **different storages**: a legacy alloca with
-`llvm.lifetime` markers and a `frame.local` site may coexist in one module, but
-no storage may carry both. `frame-upgrade` converts the legacy storages (it is
-idempotent and leaves sites untouched), so a frontend can migrate one variable
-at a time; the automatic pipeline insertion means a module that still contains
-markers is converted before the first middle-end pass unless
-`-disable-frame-upgrade` is used, in which case the legacy part keeps today's
-semantics (and today's known inconsistencies).
+### Pass 2, one three-state traversal per site
 
-### V7 — layout certificate (on demand, `-verify-frame-layout`)
+For each site `s`, run a worklist traversal over pairs of a basic block and a
+state in `{0, 1, 2}`, starting from `(entry, 0)`. Processing a pair means
+walking the block's instructions in order with a running state, recording the
+state at every instruction, applying the site's events (the opener changes `0`
+to `1`, any end changes `1` to `2`), and pushing each successor with the final
+running state.
 
-The layout pass emits, besides frame indices, the **site → extent assignment**
-it decided (a side table for the certificate; the IR itself is not rewritten).
-The certificate re-checks from the final IR plus that assignment:
+The traversal answers all three relations. Re-entry is detected when the opener
+is reached with a running state of `1`. `LiveAt` for a recorded position is
+true exactly when the set of states recorded at that position is `{1}`; a
+state `0` or `2` in the set is a witness path on which the site is not live, and
+an empty set means the position is unreachable and no execution visits it.
+`Overlap` for two sites is decided afterwards by one membership test each:
+`opener(b)` belongs to the set of instructions recorded in state `1` of `a`, or
+the symmetric condition holds. This is exact, as proved in `01` section 1.3.
 
-1. every pair of sites whose assigned extents share a byte and are not
-   ancestor/descendant satisfies `¬Overlap(a,b)` (exact query);
-2. every `distinct` root is disjoint from all other sites and from every live
-   foreign allocation;
-3. alignment (M4), `renew` containment, and the frame-size report.
+The cost is `O(V + E)` per site, so `O(n · (V + E))` for a function with `n`
+sites, with `O(V)` memory per traversal since the traversals run one at a time
+and their marks are discarded after the queries are answered. A batched
+implementation that keeps a three-bit-per-site vector for every block and runs
+the same information as a worklist dataflow costs
+`O((V + E) · n / 64)` word operations. There is no per-pair product, no
+fixpoint over pairs and no use walking.
 
-M3 (frames vs heap/globals/other activations) is a frame-allocation property,
-checked by the frame allocator together with the assignment's stack discipline;
-it is not recomputable from one function's IR and is deliberately outside the
-certificate.
+### Pass 3, the conflict relation and observability
 
-*Cost*: O(shared pairs) after the per-site reachability sets are computed,
-each check being an O(1) bitset test. The sets are computed once per function
-(the `Live`/state bitsets of `01` §1.4) and invalidated when the CFG or any
-scope changes; no cache lives across passes.
+The conflict relation is computed exactly for the pairs the layout considers.
+For a candidate pair, the analysis builds a product automaton over the
+instructions that read or write the bytes the two extents would share. The
+automaton state records the most recent writer of those bytes, which is one of
+"nobody yet", "the first site" and "the second site"; a read through one site
+while the other is the last writer is the conflict event. The automaton has
+the size of the control-flow graph and is evaluated per candidate pair, at
+`O(V + E)` each, with caching inside the pass. A conservative may-liveness
+bitset over the sites' accesses can be used as a negative prefilter, since it
+can prove that the two sites never hold values in flight at the same point,
+but every positive answer is re-checked with the exact automaton.
 
-### 3.1.1 The general verification algorithm
+Observability is computed with the use closure of the handles: an instruction
+that compares, converts, captures, stores or returns a handle makes its site
+observed. This is a scan of the sites' uses and costs the number of uses.
 
-No structural assumption: arbitrary CFG, loops, conditional openers, any number
-of ends per site, crossing regions. `n` = sites, `I` = instructions.
+### The certificate
 
-**Pass 1 — linear scan, O(I).** Collect sites, their ends, and renewals; all
-shape/containment checks are local (resolve the operand chain, compare constant
-offsets/sizes). Group the `LiveAt` queries: `queries[s]` = the renewal
-positions whose ancestor chain contains `s`.
-
-**Pass 2 — one 3-state traversal per site, O(V+E) each.**
-
-```
-for s in sites:
-  worklist = [(entry, 0)];  seen[block][state] = false
-  while worklist not empty:
-    (B, st) = pop
-    if seen[B][st]: continue
-    seen[B][st] = true
-    cur = st
-    for i in B:                       # instructions in order
-        record(i, s, cur)             # state of s while i executes
-        if i = opener(s):
-            if cur == 1: report REENTRY(s)   # V3
-            cur = 1
-        elif i in ends[s]:
-            if cur == 1: cur = 2
-    for B' in successors(B): push (B', cur)
-
-  for (R, p) in queries[s]:           # V4
-      let S = { recorded states of s at p }
-      if S is empty: continue         # unreachable instruction, no execution
-      if S != {1}: report NOT_LIVE(s, R)
-```
-
-Why it is exact: each site has one opener; no re-entry makes every instance a
-single interval; the `(block, state)` traversal visits each pair once and
-records the state of `s` at every instruction on every path, so `S = {1}` is
-exactly "every execution of `p` has `s` live" (states 0 or 2 in `S` are the
-witnesses that some path reaches `p` without `s` open).
-
-**Pass 3 — interference tests (on demand: the V7 certificate and the
-layout).** For two sites `a`,`b`:
-
-```
-Overlap(a,b) ⇔ opener(b) ∈ { i | record(i, a, 1) }
-               ∨ opener(a) ∈ { i | record(i, b, 1) }
-```
-
-i.e. take the two traversals' state-1 marks and test one membership (O(1) with
-a bitset of instruction ids). The certificate runs the test for every pair
-whose assigned extents share bytes.
-
-**Complexity.** O(I + n·(V+E) + Q) time with O(V) memory per traversal
-(traversals are sequential and their marks are discarded after the queries),
-where `Q` is the number of renewal queries; the certificate adds O(m) tests for
-`m` sharing pairs. A batched implementation keeps a 3n-bit vector per block and
-runs the same information as a worklist dataflow: O((V+E)·n/64) word
-operations. There is no per-pair product, no fixpoint over pairs, no use
-walking, and no structural precondition.
-
-### 3.1.2 What is deliberately not a verifier rule
-
-- Liveness of every access (would need alias analysis): dead-token accesses are
-  **dynamic** poison/UB, exactly as marker semantics is today.
-- That a scope covers all of a source variable's uses: that is the frontend's
-  obligation (`05` §5.5); the verifier checks only shapes and relations.
-- The fold rule: folds are exact facts; a pass that folds without `Overlap` is
-  a normal optimization bug, not verifier-detectable (operands are erased).
-  The instrumented `-verify-frame-folds` (debug) records folded pairs and
-  re-checks `Overlap`/same-root arithmetic for tests and CI.
-
-## 3.2 Structure checks and their cost
-
-`n` = number of sites in the function, `V`/`E` the CFG. One 3-state reachability
-per site (`01` §1.4) gives the `Live` and state bitsets:
-
-| Check | Cost |
-| --- | --- |
-| V1/V2/V5/V6 shapes | O(1) per instruction |
-| V3 re-entry | O(1) per site from its state bitsets |
-| V4 renewal | O(1) per use from the ancestors' state bitsets + local resolution |
-| `Overlap(a,b)` | O(1) bitset test after the O(n·(V+E)) precomputation |
-| `LiveAt(s,p)` | O(1) bitset test |
-| V7 certificate | O(shared pairs) tests (plus the precomputation) |
-| layout | greedy packing: O(n²/64) bitset word operations + the precomputation |
-
-The precomputation is one 3-state BFS per site, O(n·(V+E)) time and
-O(n·V/64) words of memory, computed once per function when the first query is
-made; the pass manager's analysis invalidation governs its lifetime. There is
-no per-pair product and no use-walking.
+The layout pass emits, in addition to frame indices, the assignment of extents
+to root sites. The certificate re-checks, from the final IR and that
+assignment, that every pair of sites whose extents share a byte satisfies the
+three placement rules, that `distinct` sites are disjoint from everything, and
+that alignment and renewal containment hold. It is a sweep over the extents
+sorted by their lower bound: each pair that shares bytes is tested, and each
+test is a constant-time lookup after the analyses above. The frame-level rule,
+that the activation's frame is disjoint from globals, heap and other live
+frames, is a property of the frame allocator and the stack discipline and is
+checked there, not by this certificate.
 
 ## 3.3 Layout
 
-Given the final function:
+The layout runs on the final IR and produces the extents. It works as follows.
 
-1. units are **root sites**; `renew` sites are pinned to their operand's
-   address and participate through their root;
-2. order roots deterministically: size descending, definition order as tie
-   break;
-3. place each root at the lowest aligned offset whose extent does not overlap
-   any already-placed root that must be separated from it:
-   - `Overlap(a,b)` or `distinct` on either → must be disjoint;
-   - otherwise the two may share, and the packing prefers the lowest offset
-     where they fit (greedy first-fit), so **every** `¬Overlap` pair that can
-     share is given the chance;
-4. emit frame indices; no IR rewriting, no RAUW, no post-isel edits.
+1. The units are root sites; renewal sites are pinned to their operand's
+   address and participate through their root.
+2. The roots are ordered deterministically, by decreasing size and then by
+   definition order.
+3. Each root is placed at the lowest aligned offset whose extent does not
+   overlap any already placed root that must be separated from it. A pair must
+   be separated when it value-conflicts, when both sites are observed and their
+   scopes overlap, or when either is `distinct`. All other pairs may share, and
+   the first-fit packing gives them the opportunity to.
 
-Properties:
+The properties of the layout are the following. It cannot fail, because a
+fresh extent is always available. It is deterministic, because the order and
+the first-fit rule are fixed; placements are semantically free (every valid
+placement is a machine behaviour), and determinism is a reproducibility
+property. It never narrows a scope. Its quality depends on the packing
+heuristic, which is the only knob: correctness is the three rules, which the
+certificate re-checks independently of the packing.
 
-- **Cannot fail**: a fresh extent is always available.
-- **Deterministic**: same IR → same layout (reproducibility; every valid
-  placement is a machine behavior, so the choice itself is free).
-- **Exact reuse**: the separation relation is `Overlap ∪ distinct`, not an
-  approximation; nothing provably shareable is separated by the relation
-  itself (packing heuristics may still leave bytes unused — that is a quality
-  knob the certificate does not constrain).
-- **No shrinking**: the layout never narrows a scope; declared lifetimes are
-  respected. This deletes the first-use merge that caused `#132085`.
-- `distinct` sites never share; zero-size sites do not exist (V1).
+## 3.4 The inliner's edits
 
-### 3.3.1 Inlining edits produced by the layout step
+The inliner applies the closure rule of `02` section 2.4.5 as follows. If the
+callee body contains any address observation of a pointer that is not one of
+its own sites, the inliner collects all observed caller sites and, for each of
+them, deletes the ends that could execute before the inlined region finishes on
+some path, so that the scope contains the whole region. Deleting an end is an
+extension and is always sound. Moving an opener is never necessary: a handle
+used in the callee is defined before the call and therefore dominates the
+inlined region. If a site's ends lie in a loop and the extension would keep the
+site live without bound, the inliner instead marks the cloned callee sites that
+are compared or captured `distinct`, which is coarser but always sound.
 
-The inliner (`02` §2.4.5) needs to widen observed caller scopes over the
-inlined region. Implementation:
+## 3.5 Debug and CI checkers
 
-1. if the callee body contains any address observation of a pointer that is
-   not one of its own sites, collect **all address-observed caller sites**
-   (`captures(address)` narrows the set);
-2. for each such caller site, delete the ends that could execute before the
-   inlined region is finished on some path (deleting an end is an extension),
-   so the site contains the whole inlined region. (No opener movement is
-   needed: any handle used in the callee is defined before the call, hence
-   before the inlined region — SSA dominance.)
-3. if a site's ends are inside a loop such that extension would keep it live
-   unboundedly, fall back to `distinct` on the cloned callee sites that are
-   compared/captured (coarser, always sound).
-
-## 3.4 Debug and CI checkers
+Three checks benefit from instrumentation, because the information they need is
+destroyed by the transformation itself.
 
 | Checker | What it does |
 | --- | --- |
-| `-verify-frame-layout` | V7 certificate |
-| `-verify-frame-folds` | instruments the fold path: records `(root1, root2)` (or same-root offset pair) before each fold and re-checks the exact relation at the end of the pass. Pure debug aid, no state in the IR |
-| `-verify-frame-shrink` | instruments scope shrinking: snapshots surviving observations before the edit and re-checks 2.4.3 |
-| `-verify-frame-inline` | records caller handles observed in the callee and checks each site's extension or `distinct` fallback |
+| `-verify-frame-layout` | Runs the certificate of section 3.2 on the emitted layout. |
+| `-verify-frame-shrink` | Instruments scope shrinking: it records the surviving address observations before the edit and re-checks the two conditions of `02` section 2.4.3 afterwards. |
+| `-verify-frame-inline` | Records the observed caller sites of an inlining and checks that each was extended or, for the fallback, that the cloned sites were marked `distinct`. |
+| `-verify-frame-folds` | Instruments the fold path for tests: it records the pair before each fold and re-checks `Overlap` or offset arithmetic at the end of the pass. It is a test aid, not a correctness mechanism, because a fold keeps no state. |
 
-There is no access-handle checker: with no object value there is no second way
-to address a local.
+## 3.6 Producibility
 
-## 3.5 Producibility
+Every verifier rule has a producer-side fallback, so no legal producer is
+forced to abandon the model.
 
 | Rule | Fallback |
 | --- | --- |
-| V1 sites | keep the local in the shared model (dynamic alloca-like); without a scope it is never merged |
-| V2 ends | delete the scope (widen to function exit) |
-| V3 re-entry | insert the missing ends or widen |
-| V4 renewal | use a new `frame.local` site instead of a renewal (address may differ) or widen the parent |
-| V7 layout | a fresh extent is always legal; the layout never fails |
+| V1, sites | Keep the allocation in the shared model, or give it the whole-function scope without `distinct`. |
+| V2, ends | Delete the scope, which widens it to the function exit. |
+| V3, re-entry | Insert the missing ends, or extend the scope so that it is entered once. |
+| V4, renewals | Use an independent site instead of a renewal, accepting that the address may change, or extend the parent's scope. |
+| V6, mixed modes | Let `frame-upgrade` convert the storage. |
 
-Frontends that cannot compute precise scopes emit the whole-function scope
-(explicit `frame.local` at entry with no end): correct, never merged, never
-folded.
+A frontend that cannot compute precise scopes emits the whole-function scope,
+which is always correct: the site is live for the entire activation, it never
+shares storage, and comparisons against it are not folded.

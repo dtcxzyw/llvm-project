@@ -1,165 +1,176 @@
 # 06 — Upgrade Path and Validation
 
+This document defines how existing IR is converted into the new representation,
+how the old intrinsics are deprecated, how `llubi` is extended to implement and
+check the model, which tests the implementation must pass, and which
+measurements decide acceptance.
+
 ## 6.1 Input formats
 
-1. **New IR**: `frame.local` / `frame.end` / `renew` / `distinct`; no
-   `llvm.lifetime`, no `alloca` for scoped locals.
-2. **Legacy IR**: `alloca` + `llvm.lifetime.start/end` (current one-argument
-   form); converted by `frame-upgrade` before the first middle-end pass.
-3. **Pre-2025 bitcode** (two-argument `lifetime`): `AutoUpgrade` drops the size
-   operand; the result is format 2.
+There are three input formats. New IR contains `frame.local`, `frame.end`,
+`renew` and `distinct`, and no `llvm.lifetime`. Legacy IR contains `alloca`
+together with the current one-argument `llvm.lifetime.start` and
+`llvm.lifetime.end`, and is converted by `frame-upgrade` before the first
+middle-end pass observes it. Pre-2025 bitcode contains the two-argument
+lifetime form; `AutoUpgrade` already removes the size operand, after which the
+module is in the second format.
 
-**Who runs the upgrade.** `opt`/`llc`/`lli` insert `frame-upgrade` whenever the
-module contains `llvm.lifetime` or a scoped local pattern that needs conversion
-(the reader records it in a module flag); the clang/rustc pipelines list it
-first. `-disable-frame-upgrade` is the explicit escape for tests that want the
-legacy path. Legacy IR that is never upgraded keeps today's marker semantics and
-today's known inconsistencies: legacy mode is a compatibility window, not a
-correctness claim.
+`frame-upgrade` is inserted automatically rather than left to the user. The
+`opt`, `llc` and `lli` tools prepend it whenever the module contains lifetime
+markers, which the reader records in a module flag, and the clang and rustc
+pipelines list it first. The `-disable-frame-upgrade` option is the explicit
+escape for tests that want the legacy path. Legacy IR that is never upgraded
+keeps today's marker semantics, including today's known inconsistencies, and
+that mode is a compatibility window rather than a correctness claim.
 
-## 6.2 `frame-upgrade`
+## 6.2 The conversion
 
-The conversion is per allocation; it never leaves one storage with two
-contradictory prescriptions.
+The conversion proceeds allocation by allocation and never leaves one storage
+with two contradictory prescriptions.
 
-1. **Marker-free, entry-block, constant-size `alloca`** → one **entry site**
-   (`frame.local` at the entry block, no end): an explicit whole-function
-   scope. Correct, never merged, never folded. (No implicit lifetime exists in
-   the output.) An address-*unobserved* alloca may instead get a use-region
-   synthesis (`07`-style): sites covering the uses, with resets.
-2. **Single pair** (`alloca; start; …; end`): the period becomes a site;
-   `%r = frame.local` is placed at the start (hoisted to the nearest common
-   dominator of the region's uses if the start is conditional — an extension);
-   every access inside the region is rewritten to the handle (use closure);
-   `frame.end` at the ends. Address-only uses may keep using the handle (same
-   address).
-3. **Several pairs**: one site per maximal live period **only when the
-   allocation's address is unobserved** (no comparison/`ptrtoint`/capture/store
-   of any derived pointer). If the address is observed — including the LangRef
-   guarantee that a second `lifetime.start` does **not change the address of
-   the object** — the conversion emits **one root site covering the whole
-   function plus a `renew` per period** (each period gets a fresh token and a
-   reset; the root keeps the address stable). This preserves the old
-   single-address behavior exactly where it was observable; the root is live
-   everywhere, so that allocation loses reuse.
-4. **Use reachable from several periods / a pointer crossing a period
-   boundary** (`#95630`): collapse to the whole-function root of step 3 (a
-   widening), regardless of observability.
-5. **Address uses outside every period**: same whole-function root.
-6. **Zero-size allocas** are left in the shared model (`alloca`, no scopes):
-   they have no bytes and no observable identity.
-7. **Dynamic allocas** (runtime size, `stacksave` region, non-entry allocas):
-   markers are dropped; the shared semantics is unchanged. Promotion of a
-   dynamic alloca to a site follows `05` §5.4 and is only allowed when
-   per-instance address identity is unobservable.
-8. **Old optimized bitcode**: a comparison may already have been folded by a
-   previous compiler under the old "distinct allocas" assumption, with no
-   observation left in the IR. The upgrader marks every alloca whose address is
-   **still observed** as `distinct`, reproducing the old assumption where it
-   still matters. **Residue**: an observation already erased by the old
-   compiler cannot be recovered; the alternative (mark *every* static alloca
-   `distinct`) would preserve old bitcode exactly but delete all reuse for old
-   modules; it is rejected. The residue is confined to IR whose constants came
-   from an inconsistent model and has no well-defined behavior to preserve.
-9. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual and
-   bitcode IR are converted by the same pipeline pass; `AutoUpgrade`'s per-call
-   hooks cannot do the CFG rewriting and are not used.
+An `alloca` in the entry block with a constant size and no markers becomes a
+site whose opener sits in the entry block and which has no end, so its scope is
+the whole function. This is explicit: the model has no implicit lifetime.
 
-The conversion widens where it must (steps 3–5) and never narrows a period
-without the unobserved precondition; no defined access or address
-observation becomes undefined or changes its value.
+An `alloca` with a single pair of markers becomes a site whose opener is placed
+at the start marker, hoisted to the nearest common dominator of the region's
+uses when the start is conditional, and whose ends are placed at the end
+markers. Every access that lies inside the region is rewritten to the handle;
+address-only uses may keep using the handle, because the address is the same.
+
+An `alloca` with several pairs is handled by the observability of its address.
+If the address is never observed, the conversion emits one site per maximal
+live period, and the layout is free to share storage among them. If the address
+is observed anywhere, the conversion emits one root site whose scope covers the
+whole function and one renewal per period, because the LangRef guarantees that
+a second `lifetime.start` does not change the address of the object. The
+renewals give each period a fresh token, and the root preserves the address.
+The cost is that the root is live everywhere and therefore never shares, which
+is the price of preserving the address guarantee.
+
+A use that is reachable from several periods, or a pointer that crosses a
+period boundary, collapses the allocation to the whole-function root, because
+there is no way to attribute the use to one period.
+
+An `alloca` outside the entry block, with a run-time size, or inside a
+`stacksave` region is a dynamic allocation. Its markers are dropped and its
+shared semantics is unchanged.
+
+Zero-size allocas stay in the shared model, because they have no bytes and no
+observable identity.
+
+Old optimized bitcode may already contain comparisons that a previous compiler
+folded under the old assumption that allocas always have distinct addresses,
+with no observation left in the IR. The upgrader marks every alloca whose
+address is still observed as `distinct`, which reproduces the old assumption
+wherever it still matters. A comparison that the old compiler already erased
+cannot be recovered, and that residue is an explicit boundary: it is confined
+to IR whose constants came from an inconsistent model and which therefore has
+no well-defined behaviour to preserve. Marking every alloca `distinct` would
+preserve the old bitcode exactly, but it would delete all reuse for old
+modules, and that alternative is rejected.
+
+The conversion widens where it must, in the multi-period and cross-period
+cases, and it never narrows a period without the unobserved precondition. No
+defined access and no address observation changes its meaning.
 
 ## 6.3 Deprecation
 
-- `llvm.lifetime.start/end` keep parsing; a deprecation note replaces their
-  semantics. Mixing a `frame.local` with lifetime markers on the same storage
-  is a verifier error (V6).
-- Out-of-tree producers emitting `alloca` (+ markers) keep working through the
-  upgrade; producers emitting no markers keep working (entry sites).
+`llvm.lifetime.start` and `llvm.lifetime.end` keep parsing, but their semantics
+is replaced by a deprecation note. A `frame.local` whose storage still carries
+lifetime markers is a verifier error, as described by rule V6 in `03`.
+Out-of-tree producers that emit `alloca` with or without markers keep working
+through the upgrade.
 
-## 6.4 `llubi` extension plan (R10)
+## 6.4 Extending llubi
 
-The machine of `02` is the deliverable and `llubi` is the implementation
-target. `llubi` already implements the shared instruction-level provenance
-rules; SL adds:
+The machine of `02` is the primary deliverable, and `llubi` is the
+implementation target. `llubi` already implements the shared provenance rules
+for pointers, `ptrtoint`, `inttoptr` and comparisons, so the work is the
+stack-specific layer.
 
-1. **Sites and instances**: a `frame.local` execution creates an instance with
-   a fresh token and resets its extent; `frame.end` kills it; `renew` pins the
-   address to its operand. `MemoryObject` gains `SiteInstance` and `RootSlot`
-   kinds; frames carry `Π`.
-2. **Placement**: canonical (the layout's result) and **enumerating** (all
-   placements satisfying M1/M2/M3/M4 for small programs); run the catalogue
-   under both and check that no execution observes two different values for one
-   relation.
-3. **Exact relations**: `Overlap`/`LiveAt` are computed by the per-site
-   3-state reachability of `01` §1.4; the enumerating mode cross-checks that no
-   placement co-locates an `Overlap` pair (M1) and that all folding rules hold.
-4. **Access rules**: token liveness, extent bounds, `renew` operands, wildcard
-   exposures (`ptrtoint` snapshot / `inttoptr`).
-5. **Inlining**: the extension rule (`02` §2.4.5) is part of the transformation
-   test: a source program and its inlined target must have equal observation
-   behavior.
-6. **Cross-activation**: pointers keep `inv`; unwinding pops frames;
-   `setjmp` conservative; coroutine suspend preserves state.
+First, `MemoryObject` gains a site kind with an instance token and a root slot
+with an extent. Each execution of `frame.local` creates an instance and resets
+nothing, because the model has no reset; each execution of `frame.end` ends
+the instance and its descendants.
 
-Test programs: every reproduction of `research/problem/03` (A1–A7, B1–B5,
-C1–C6, D1–D4) under canonical and enumerating placements; `#230810`; stale
-loads/stores; same-site stale-vs-fresh comparisons (`eq` true, access denied);
-`renew` chains (placement new, unions); `¬Overlap` co-location with resets
-(value-safety, L3); the inliner extension rule (a cross-frame comparison that
-was false before inlining stays false); a mutant pass that co-locates an
-`Overlap` pair must be caught.
+Second, `llubi` implements the placement choice. In its canonical mode it uses
+the layout's result. In its enumerating mode, intended for small programs, it
+enumerates all placements satisfying the value, identity, exposure, `distinct`
+and frame rules, runs the program under each, and checks that no execution
+observes two different values for one address relation and that every folded
+constant agrees with every admissible placement.
+
+Third, it implements the exact relations of `01` section 1.3 with the
+three-state traversal, and the value relation of section 1.4, so that the
+enumerating mode can verify the rules directly instead of trusting the layout.
+
+Fourth, it implements `renew`, including the requirement that the parent is
+live at every use, and the wildcard rules through the exposure map.
+
+The test programs must cover every reproduction of `research/problem/03`,
+including the classes A1 to A7, B1 to B5, C1 to C6 and D1 to D4, under both
+canonical and enumerating placements. They must also cover `#230810`, stale
+loads and stores, comparisons of two instances of one site, renewal chains
+including placement new and union members, the sharing of unobserved value
+disjoint sites, the C5 case in which escaped objects are coalesced and compared
+after their scopes, and the inliner's closure rule. A mutant pass that
+co-locates a value-conflicting pair, or an observed pair with overlapping
+scopes, must be caught by the enumerating mode.
 
 ## 6.5 Compiler tests
 
-- `llvm/test/Verifier/sl-*.ll`: one positive and one negative per V1–V6,
-  including re-entry, non-`LiveAt` renewals, cross-address-space sites,
-  mixed-mode modules, zero-size sites.
-- `llvm/test/Transforms/FrameUpgrade/*`: single pair, multi-pair, nested
-  starts, unbalanced ends, `#28641`, `#95630`, opaque calls, address uses
-  outside periods, old bitcode with folded comparisons (`distinct`
-  reproduction), auto-insertion / `-disable-frame-upgrade`.
-- `llvm/test/Transforms/InstCombine/sl-icmp.ll`: every fold-matrix row,
-  including "same root offsets", "different roots with and without `Overlap`",
-  `phi`/`select` arms, poison, vectors, foreign storage.
-- `llvm/test/Transforms/Inline/sl-scopes.ll`: the extension rule and the
-  `distinct` fallback.
-- `llvm/test/Transforms/*/sl-effects.ll`: DSE/GVN/MemCpyOpt/LICM/SROA around
-  openers, ends, resets, and `renew`.
-- `llvm/test/CodeGen/X86/sl-layout.ll`: `StackColoring` no longer runs;
-  packing, alignment, determinism, the `#132085` refusal, `renew` pinning.
-- Corpus: `opt -passes=frame-upgrade,verify` plus the debug checkers over the
-  test-suite `.ll`; 100 % acceptance expected.
+The verifier tests must include one positive and one negative case for each of
+V1 to V6, including re-entry, renewal without a live parent, cross-address-space
+sites, mixed-mode modules and zero-size sites.
 
-## 6.6 Measurements that decide acceptance
+The upgrade tests must cover a single marker pair, several pairs with observed
+and unobserved addresses, nested starts, unbalanced ends, `#28641`, `#95630`,
+opaque calls, uses reachable from several periods, old bitcode with folded
+comparisons, the automatic insertion of the pass and the disable option.
+
+The fold tests must cover every row of the table in `04`, including the same
+root offsets, different roots with and without overlap, `phi` and `select`
+arms, `poison`, vectors, foreign storage and the in-bounds condition.
+
+The inlining tests must cover the closure rule, the `distinct` fallback and
+exit-path ends. The memory tests must cover dead-store elimination, GVN,
+`MemCpyOpt`, LICM and SROA around scope instructions. The code generation tests
+must cover the layout, alignment, determinism, the `#132085` refusal and
+renewal pinning.
+
+Finally, a corpus run must convert and verify the test suite with
+`opt -passes=frame-upgrade,verify` and the debug checkers, with a hundred
+percent acceptance expected.
+
+## 6.6 What decides acceptance
 
 | Claim | Measurement |
 | --- | --- |
-| the measured 7zip fold survives | inlined self-assignment shapes; branch/code-size deltas |
-| no stack regression | frame sizes over llvm-test-suite at `-O2`/`-Os`; the 8200 B `foo` anchor; the first-hand 646-function corpus scripts (`work/review/esc_corpus.py` and friends) must be re-run for the exact relation, which can only share *more* than the previous may relation |
-| no compile-time regression | `-ftime-report` for upgrade/layout and the per-site reachability (`O(n·(V+E))` per function, `O(1)` queries) |
-| reuse quality | bytes per function, number of sites, number of co-located `¬Overlap` pairs |
-| correctness | llubi enumerating mode over the catalogue; the mutant co-location pass must be caught |
-| sanitizers | ASan/HWASan/MSan runs; `-fsanitize-address-use-after-scope` |
-| coroutines | frame-size tests (`#43598`, `#88806`) |
-| `#132085`/`#45725` fixed | the dossier's reproductions |
+| The measured self-assignment fold survives | Inlined self-assignment shapes, branch counts and code size |
+| No stack regression | Frame sizes over the test suite at `-O2` and `-Os`, with the 8200-byte `foo` anchor, and the first-hand corpus scripts under `work/review/` adapted to the value rule |
+| No compile-time regression | `-ftime-report` for the upgrade, the layout, the three-state traversals and the value analysis |
+| Reuse quality | Bytes per function, number of sites, number of sharing pairs, distribution of observed and unobserved sites, and the exact conflict relation between every sharing pair |
+| Correctness | `llubi` enumerating mode over the catalogue, and the mutant pass described in section 6.4 |
+| Sanitizers | ASan, HWASan and MSan runs with `-fsanitize-address-use-after-scope` |
+| Coroutines | Frame-size tests, including the `#43598` and `#88806` shapes |
+| The catalogue is fixed | The reproductions of `#45725` and `#132085` |
 
-Reference numbers from the previous design's first-hand runs (the exact
-relation can only improve the sharing side):
-
-- `foo` (`research/problem/05` §5.1.1): today 8200 B; SL's two-extent layout
-  8192 B.
-- `#132085`: today `lli` exit 1 with first-use coloring, 0 with it off; SL
-  forces separation (no end may move).
-- 646-function / 14-module clang `-O2` corpus (previous relation, declared
-  scopes): +0.54 %; with the upgrade's use-region synthesis: −2.7 % object
-  frame bytes. SL's exact relation removes the over-separation part of the
-  first number.
+Some reference numbers from earlier first-hand runs remain useful as
+orientation. The `foo` example of `research/problem/05` compiles to 8200 bytes
+today, and its layout under this model has two extents. The `#132085`
+reproduction exits with status one under today's first-use colouring and with
+status zero when the colouring is disabled. A 646-function, 14-module corpus
+of `clang -O2` output measured frame growth of 0.54 percent with declared
+scopes alone and a reduction of 2.7 percent with use-region synthesis under an
+earlier relation. Those scripts must be adapted to this model and re-run before
+the corresponding claims are treated as measured.
 
 ## 6.7 Definition of done
 
-The deliverable is this document set: the operational semantics (`02`), the
-verifier and layout (`03`), the fold rules (`04`), the pass/frontend mapping
-(`05`), and the upgrade/validation plan (`06`). The implementation target is
-`llubi` (6.4); compiler implementation is downstream work whose interfaces are
-fixed here.
+The deliverable is this document set: the model in `01`, the operational
+semantics in `02`, the verification and layout algorithms in `03`, the fold
+rules in `04`, the optimizer and frontend mapping in `05`, and the upgrade and
+validation plan in `06`. The implementation target is `llubi`; the compiler
+implementation is downstream work whose interfaces are fixed by these
+documents.

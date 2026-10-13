@@ -1,184 +1,200 @@
-# 05 — Optimizations, Passes, and Frontends
+# 05 — Optimizations, Passes and Frontends
 
-## 5.1 Memory effects of the two instructions
+This document explains how the model behaves inside the optimizer, which
+obligations each class of transformation has, how frontends map their languages
+onto the representation, and how the interaction with the areas outside the
+model, such as dynamic allocations, coroutines and sanitizers, is defined.
 
-`frame.local` and `frame.end` are **instructions**, not calls; there is no
-intrinsic attribute surface to teach and no `assume`-style declaration whose
-position matters.
+## 5.1 Memory effects of the scope instructions
 
-| Instruction | Bytes | Value state |
-| --- | --- | --- |
-| `frame.local` / `renew` | **writes (resets) its extent to `undef`** | creates the instance token |
-| `frame.end` | no byte change | kills the token; accesses through it become poison/UB |
+`frame.local` and `frame.end` are instructions, not calls, and they have no
+memory effect at all. Opening a scope creates an instance token; ending a scope
+removes it. Neither instruction reads or writes bytes.
 
-Semantics for analyses:
+This is a deliberate simplification relative to `llvm.lifetime.start`, which
+was documented as a store of `undef` and was modelled as a clobber. It is
+sound because a new lifetime that reads bytes before writing them reads
+`undef` in the source program, and any concrete value that a shared slot
+happens to contain is a refinement of `undef`. The practical consequences are
+the following.
 
-- `frame.local` is a **def of its whole extent** (like a `store undef`); stores
-  before it are dead; loads cannot be forwarded across it.
-- `frame.end` has no memory effect. A load/store moved *before* it is a
-  refinement (more defined); moved *after* it through the same handle becomes
-  poison/UB, i.e. a pass must not turn a defined access into an undefined one.
-- Address computation is unaffected by both.
+- Alias analysis and MemorySSA do not need special cases for the scope
+  instructions, because there is nothing for them to model beyond ordinary
+  loads and stores.
+- Dead-store elimination works normally on the accesses; it is not required to
+  reason about a reset.
+- A load through a handle whose instance has ended is `poison` regardless of
+  memory, which is a property of the provenance check and not of the memory
+  state.
 
 ## 5.2 Alias analysis
 
-For **defined (in-bounds) accesses** (both through live tokens):
+For accesses that are defined, that is, accesses through live tokens inside
+their extents, alias analysis gives the following answers.
 
-- **Different roots: NoAlias.** Suppose both accesses are defined, so both
-  instances are live at their accesses. If the accesses could conflict (same
-  bytes, program-order dependence), the two roots would be simultaneously live
-  at some point → `Overlap` → M1 separates them in every placement → the
-  addresses differ. Co-located roots only occur for `¬Overlap` roots, and then
-  the reset rule (L3) makes cross-root value flow impossible. So NoAlias is
-  sound and matches today's `alloca` behavior.
-- **Same root (including `renew` chains): MayAlias**; ordinary dependence
-  analysis in the root's extent.
-- **Foreign storage**: the shared model.
+Two accesses through different root sites are `NoAlias`. Suppose they could
+conflict. If both are ordinary accesses through handles, the conflict relation
+would hold for the two sites, so the value rule would force their extents
+apart, and the accesses would not share bytes. If one of them is a wildcard
+access through an exposed address, the exposure rule forbids it while the
+other site accesses the shared bytes. In either case the accesses cannot
+conflict while both are defined, so `NoAlias` is sound and matches what alias
+analysis reports for distinct allocas today.
 
-`distinct` sites are NoAlias against everything (they are disjoint from all
-sites in every placement); this is the same answer the same-root/different-root
-rule already gives for other sites, but `distinct` also excludes foreign
-storage classes.
+Two accesses through the same root are `MayAlias` and are analysed as ordinary
+accesses to one extent. This includes renewals, which share their parent's
+root. A `distinct` site is `NoAlias` against everything.
 
-This deletes the entire "teach MemoryLocation/DSE/GVN about a call intrinsic"
-port: the AA answers come from the site relation (`Overlap`) plus L3, both
-already implemented for the layout/certificate.
+## 5.3 Individual passes
 
-## 5.3 Specific passes
+**mem2reg, SROA and LogicalSROA.** Promotion deletes a site together with its
+scopes, and it requires the same address-observation precondition as any other
+change of identity. Splitting produces new sites with their own scopes, and a
+piece never shares a site with another piece. A site with no uses at all may be
+deleted by the dedicated cleanup, because no access, no observation and no
+renewal depends on it.
 
-- **mem2reg / SROA / LogicalSROA**: sites replace allocas. Promotion deletes
-  the site and its scopes (with the usual address-observation precondition for
-  observable identity changes); splits produce new sites with fresh scopes;
-  pieces never share one site. A site with no uses at all may be deleted by the
-  dedicated cleanup: its resets cannot be observed (no access exists), so the
-  removal is unobservable; generic DCE must keep it while any use remains
-  because the reset is a write.
-- **DSE**: a store through a root is dead as soon as no load through the *same
-  root* can read it before the scope ends — cross-root reads are
-  reset-separated (L3), so their presence does not keep it alive. Stores before
-  an opener are dead (the opener resets).
-- **GVN/NewGVN**: the opener is a def of its extent; loads after it cannot be
-  forwarded from before; same-root value flow is ordinary. No special "reset
-  means undef" hook beyond the store semantics.
-- **MemorySSA**: the opener is a `MemoryDef` of the site's extent (a
-  `MemoryLocation` derived from the instruction itself, not from an operand);
-  `frame.end` creates no access. Walkers stop at the opener for aliasing
-  locations; the layout/`Overlap` relation supplies NoAlias between roots.
-- **LICM / loop transforms**: an opener inside a loop is a def in the loop; a
-  store cannot leave a scope (UB). **Cloning or duplicating a site changes its
-  identity**, so an unrolled/versioned copy must preserve address relations:
-  keep one site with ends per clone, or hoist a root and use `renew` per clone
-  (same address), unless the site is address-unobserved (`02` §2.4.6).
-  Re-entry is verifier-checked, so clones must come with ends.
-- **MemCpyOpt**: extension is always sound; shrinking requires the unobserved
-  precondition; call-slot rewrites pass handles; the result of an elimination
-  that needs a lifetime at a call site uses `renew`.
-- **Inliner**: `02` §2.4.5 (scope extension), `03` §3.3.1 (the edits).
-- **CodeExtractor / HotColdSplit / outlining**: extracted sites are new sites
-  in the new function; handles passed across the boundary are foreign
-  arguments; the transformation *adds* M3 facts, so it is a refinement (L6).
-- **CoroSplit**: an object whose address lives across a suspend moves to the
-  coroutine frame and leaves the stack model: it becomes a heap-like allocation
-  with allocation-disjointness; its scopes are rebuilt where opener and
-  accesses land in one split function (with valid ends), otherwise dropped and
-  the handle is the address carrier. The splitter must not leave a scope that
-  spans two split functions.
-- **ASan / HWASan / MSan / MTE**: the scope extent is the poison/unpoison
-  region; the site is the `frame.local`; instrumentation brackets opener/end.
-- **SelectionDAG / GlobalISel**: sites become frame indices; scope
-  instructions emit no code (except sanitizer brackets); the layout replaces
-  `StackColoring`.
+**Dead-store elimination.** A store through a site is dead when no read
+through the same site can observe it, because a shared site would be separated
+from this one whenever a read through the shared site could observe the store,
+which is exactly what the conflict relation rules out.
 
-## 5.4 Dynamic allocas and promotion
+**GVN and NewGVN.** The scope instructions are not defs and not clobbers, so
+value numbering and load elimination work on the ordinary memory effects of
+the accesses. No special "reset means undef" hook is required, because there is
+no reset.
 
-- Dynamic allocas (`alloca` with runtime size, `stacksave`/`stackrestore`) stay
-  in the shared model: no scopes, no `distinct`, disjoint from the static frame
-  while live, never merged, never folded (except the permanent cross-class fact
-  against frame sites).
-- A non-entry, constant-size alloca is *not* a site either: each execution
-  allocates fresh storage, so instances have distinct addresses while the old
-  C/LLVM semantics holds; a site would give all instances one address.
-- A dynamic alloca may be promoted to a site only when **per-instance address
-  identity is not observable**: either its address is never observed, or it is
-  observed only within one instance's lifetime and no two instances are ever
-  compared. Under that condition the promotion:
-  1. gives it explicit scopes at each former dynamic-allocation point (the
-     former per-execution storage becomes a fresh `frame.local`, or a
-     `renew`-style reset per execution if the address must stay stable within a
-     scope);
-  2. preserves value semantics: without per-execution scopes, prove
-     write-before-read (the whole-function scope has no reset).
-  If the address can be observed across instances (the common
-  "address stored in a container" case), the promotion is **not** allowed and
-  the alloca stays dynamic.
+**MemorySSA.** Scope instructions create no memory accesses. Ordinary load and
+store accesses form the memory graph, and the sharing rules guarantee that
+distinct roots do not alias for defined accesses.
+
+**LICM and loop transformations.** An access may not be moved out of its
+scope, because that would turn a defined access into `poison` or undefined
+behaviour. Address computations move freely. Cloning a site, for example while
+unrolling, creates a new identity, so a transformation that duplicates an
+observed site must keep one site with additional ends or hoist a root and open
+a renewal per clone; if the site is unobserved, cloning into independent sites
+is allowed.
+
+**MemCpyOpt.** Extending a scope is always sound. Shrinking requires the two
+conditions of `02` section 2.4.3. A copy elimination that needs a lifetime at a
+call site opens a renewal rather than reusing an unrelated scope.
+
+**Inliner.** The rule is in `02` section 2.4.5 and its implementation in `03`
+section 3.4.
+
+**Code extraction, outlining, hot-cold splitting.** Extracted sites live in the
+new function, handles passed across the boundary become foreign arguments, and
+because frames are fixed extents the transformation adds disjointness facts, so
+it is a refinement.
+
+**CoroSplit.** An object whose address lives across a suspend moves to the
+coroutine frame and leaves the stack model; it becomes a heap-like allocation
+with allocation disjointness. Scopes are rebuilt where the opener and the
+accesses land in one split function and are dropped otherwise, in which case
+the handle remains the address carrier. A scope must not be left spanning two
+split functions.
+
+**Sanitizers.** The scope is the poison and unpoison region. ASan, HWASan,
+MSan and memory tagging bracket the scope instructions with their
+instrumentation of the extent, and the `#157852` convention, that a dead load
+is `poison` and that trapping on it is an implementation choice, is unchanged.
+
+**SelectionDAG, FastISel and GlobalISel.** Sites become frame indices. The
+scope instructions produce no code, except for the optional sanitizer
+instrumentation. The layout replaces `StackColoring`.
+
+## 5.4 Dynamic allocations and promotion
+
+Dynamic allocations, meaning `alloca` with a run-time size, `alloca` outside
+the entry block, and the `stacksave` and `stackrestore` region, stay in the
+shared model. They carry no scopes, no `distinct` and no renewals, they are
+disjoint from the static frame while live, and they are never merged and never
+folded, except for the permanent cross-class fact against frame sites.
+
+Such an allocation may be promoted to a site only when per-instance address
+identity is not observable. If the address is never observed, or if it is
+observed only within a single instance and no two instances are ever compared,
+the promotion gives the allocation explicit scopes at the former allocation
+points. If the address can be observed across instances, for example because
+the address is stored in a container, the promotion is not allowed and the
+allocation stays dynamic.
 
 ## 5.5 Frontends
 
-**What a frontend emits.**
+**What a frontend emits.** For a local with a scope, the frontend emits one
+`frame.local` at the start of the scope and one `frame.end` on each exit path.
+It emits the honest language lifetime and does not need to narrow anything,
+because the model derives value liveness and observability itself. A refresh,
+in the Rust sense, is a new site if the address may change, or a renewal if the
+address must stay the same. Placement new and union members are renewals,
+optionally of a constant GEP. Objects whose address must be unique for the
+whole activation, such as garbage collector roots, carry `distinct`.
 
-| Construct | Emission |
-| --- | --- |
-| a local with a scope | one `frame.local` at scope entry, `frame.end` on each exit path |
-| a refresh (Rust `StorageLive/Dead` again) | a new site (address may change) or `renew` (address pinned) |
-| placement new / union member | `renew` (optionally of a constant GEP) |
-| GC roots, absolute allocation identity | `distinct` |
-| a local with no scope at all | the upgrade gives it an explicit whole-function scope; frontends can always emit one |
+**Range precision.** A scope is the semantic fact, and the frontend may end a
+scope early only when the site is unobserved and the language imposes no
+distinctness at the removed points. The safe default for an observed local is
+its lexical scope. This mirrors the compiler rule that a scope of an observed
+site is never shrunk.
 
-**Range precision is the frontend's responsibility.** A scope is the semantic
-fact; the frontend may end it early only where no handle of the site is
-observed (no `icmp`/`ptrtoint`/capture/store) until the next opener and the
-language imposes no distinctness. The safe default for an address-observed
-local is its lexical scope. This is the mirror of the compiler rule that a
-scope of an observed site is never shrunk.
+**C and C++.** Address-taken locals get one site per lexical scope; full
+expressions get their own sites; declarations that `goto` can bypass get the
+whole-object scope, which is the same suppression that clang implements today
+as `PR28267`, expressed as a scope instead of a missing marker. Exception
+cleanup paths carry ends. `sret`, `sret`-like return slots and `byval`
+arguments are foreign storage seen from the callee. Placement new and access
+to union members use renewals. The C rules that an object's address is
+constant during its lifetime and that pointers to dead objects are
+indeterminate are exactly the model's behaviour: stable addresses, defined
+address arithmetic, and no fold for comparisons whose scopes have ended.
 
-**C/C++ (clang/CIR)**: address-taken locals get a site per lexical scope;
-full-expressions get sites; `goto`-bypassed declarations get the explicit
-whole-object scope; EH cleanups carry the ends; `sret`/NRVO/`byval` are caller
-storage (foreign pointers in the callee). C++ placement new and union members
-use `renew`.
+**Rust.** `StorageLive` and `StorageDead` map to scope openers and ends. A
+refresh is a new site or a renewal, depending on whether the address must stay
+stable. `ptr::eq` on live locals is decided by the placement, and comparisons
+of dangling pointers are not folded, which matches Rust's requirement that
+every comparison have a coherent answer.
 
-**Rust**: `StorageLive/Dead` map to sites/ends; refreshes are new sites or
-`renew`; `ptr::eq` on live locals is exact by F3; dangling-pointer comparisons
-are language-indeterminate and are not folded (F4).
+**Julia.** Garbage-collected frame liveness maps to use-region scopes, and
+roots that must never merge carry `distinct`.
 
-**Julia**: GC-frame liveness is a scope per use region; roots that must not
-merge are `distinct`.
+**Swift and Objective-C.** ARC cleanups are exit paths with ends, and
+temporaries get sites.
 
-**Swift/ObjC**: ARC cleanups are exit paths with ends; temporaries get sites.
+**`structured.alloca`, `parallel_alloca` and MLIR `alloca_scope`.** A
+structured allocation is expressed as a site whose type gives the opaque
+layout. Interior access stays `structured.gep`, and renewals work at the base
+or at statically known offsets. Lanes of a parallel allocation are sites, and
+a lane that must be unique carries `distinct`. An MLIR alloca scope lowers to
+one site per allocation plus scopes at the scope boundaries.
 
-**`structured.alloca` / `parallel_alloca`**: a structured object is expressed
-as a site (the `frame.local` surface carries the type/alignment; a structured
-variant of the site instruction carries the opaque layout). It is never a call
-result turned into a site. Interior access stays `structured.gep` and ranges
-work at the base or at statically-known offsets; lanes are sites; `distinct`
-where identity is required.
+## 5.6 The pass port list
 
-## 5.6 Pass port list
+Everything that handles `alloca` must understand `frame.local`, and everything
+that inspects `llvm.lifetime` loses its task, because the new representation
+has no markers. The exhaustive inventory of lifetime-related sites compiled for
+an earlier variant of this work, `work/review/frame-memory-effects.md`, remains
+a useful map of which passes touch stack locals, but the intrinsic attribute
+modelling, the marker pairing and the constraint bookkeeping listed there do
+not apply. The classes that must be ported are the following.
 
-Everything that handles `alloca` must understand `frame.local`; everything that
-inspects `llvm.lifetime` loses its task (there are no markers). The exhaustive
-lifetime-surface inventory compiled for an earlier (intrinsic-based) design
-(`work/review/frame-memory-effects.md`, 168 sites / 68 files) remains a map of
-*which passes touch stack locals*, but the intrinsic-attribute, marker-pairing
-and constraint work listed there does not apply: there is no call intrinsic, no
-`frame.separate`, and no access-handle audit.
+- Instruction plumbing: the verifier, the parser and printer, bitcode, the
+  instruction builder, the instruction class, `Local.cpp`, `CloneFunction`
+  including operand remapping, LCSSA, `PredicateInfo`, and `SimplifyCFG`,
+  which must not delete a scope instruction while its handle is used.
+- Promotion and splitting: `PromoteMemoryToRegister`, `SROA`, `LogicalSROA`
+  and the alloca rewrites in `InstCombine`.
+- Memory optimizations: dead-store elimination, GVN and NewGVN, LICM,
+  `MemCpyOpt` and the MemorySSA builders.
+- Motion and cloning: the inliner, loop transforms, `JumpThreading`,
+  `CodeExtractor`, hot-cold splitting, partial inlining, tail recursion
+  elimination, `LowerMatrixIntrinsics`, `InferAddressSpaces` and
+  `CodeGenPrepare`.
+- Frame selection: `StackColoring`, which is replaced by the layout,
+  `StackLifetime`, which is replaced by the scope queries, `CoroSplit` and
+  `CoroFrame`, `SafeStack`, ASan, HWASan, MSan, memory tagging and the stack
+  size section.
+- Frontends and the upgrade path: clang, rustc, Julia, Swift and
+  `frame-upgrade`.
 
-The classes:
-
-- **instruction plumbing**: verifier, parser/printer, bitcode, `IRBuilder`,
-  `Instruction`, `Local.cpp`, `CloneFunction` (clone with operands), `LCSSA`,
-  `PredicateInfo`, `SimplifyCFG` (do not delete scope instructions; they are
-  not trivially dead while their handle is used);
-- **promotion/splitting**: `PromoteMemoryToRegister`, `SROA`, `LogicalSROA`,
-  `InstCombine`'s alloca rewrites;
-- **memory optimizations**: DSE, GVN/NewGVN, LICM, MemCpyOpt, MSSA builders;
-- **motion/cloning**: inliner, loop transforms, JumpThreading, CodeExtractor,
-  HotColdSplit, PartialInlining, TRE, LowerMatrixIntrinsics, InferAddressSpaces,
-  CodeGenPrepare;
-- **frame selection**: `StackColoring` (replaced by the layout), `StackLifetime`
-  (replaced by the scope queries), CoroSplit/CoroFrame, SafeStack, ASan/HWASan/
-  MSan/MTE, `-fstack-size-section`;
-- **frontends/upgrade**: clang, rustc, `frame-upgrade`.
-
-No pass needs a fold emitter, a constraint canonicalizer, or an access-handle
-auditor; those obligations do not exist in SL.
+No pass needs a fold emitter, a constraint canonicalizer or an access-handle
+auditor, because those obligations do not exist in this design.

@@ -1,199 +1,274 @@
-# 01 — Model
+# 01 — The Model
+
+This document defines the entities of the model, the IR surface, the static
+facts that the compiler derives from the IR, and the rules that a stack layout
+must obey. Everything later in the document set refers back to these
+definitions.
 
 ## 1.1 Entities
 
-| Entity | IR carrier | Owns |
-| --- | --- | --- |
-| **Site** | `frame.local` instruction | storage (one frame slot per activation), the static live-range region |
-| **Instance** | one dynamic execution of the site | a fresh token: access validity and provenance |
-| **Handle** | the SSA value `%p` returned by the site | activation, root site, constant offset, instance token |
-| **Renewed site** | `frame.local …, renew(%q)` | a fresh instance nested in `%q`'s storage at `%q`'s address |
-| **`distinct`** | monotone attribute on a root site | "never co-located with anything" |
+A **site** is one `frame.local` instruction. It denotes a single frame slot per
+activation and therefore owns both the object's storage and its address
+identity. Executing the instruction produces a **handle**, which is an ordinary
+SSA value that carries the owning activation, the site, a constant offset, and
+a fresh instance token. All dynamic executions of a site share one address;
+each execution has its own token, so the same site can serve many lifetimes
+(such as the iterations of a loop) without any of them observing the values or
+the validity of another.
 
-There is **no object value**. The handle is used for accesses while its token is
-live and for address computation always. The site — not a value — is what the
-layout places and what reuse moves.
+A **scope** is the region opened by `frame.local` and closed by `frame.end`.
+It is the language lifetime of the object as declared by the frontend. It
+determines which accesses through the handle are valid, and it is the region
+during which the language requires that this object's address not coincide with
+another live object's address. Several ends are allowed, one for each exit
+path, and a missing end widens the scope to the function exit.
 
-## 1.2 IR surface
+A **renewal** is a `frame.local` instruction with a `renew` operand. It opens a
+new lifetime in the storage of a live handle, at the same address, with a fresh
+token. It expresses placement new in C++, a union member becoming active, or a
+refresh of a local in the Rust sense. The renewed site is nested inside its
+parent's scope, and, as explained in section 1.6, no use of it may run after
+any of its ancestors has ended.
+
+Two sites **conflict** when, if they shared bytes, some execution could read
+through one of them and observe a write through the other. The conflict
+relation is computed exactly from the sites' accesses by tracking which of the
+two sites was the last writer of the shared bytes. It is used only to decide
+whether storage may be shared, and it is not part of the step semantics; the
+semantics of an access depends only on the scope.
+
+A site is **observed** when its handle can reveal its address: an `icmp`
+against any pointer, a `ptrtoint` or `ptrtoaddr`, a call that may capture the
+address, a store of the pointer into memory, or a return of the pointer.
+Observability is a property of the current IR and is recomputed whenever a
+transformation needs it, in the same way existing escape predicates such as
+`PointerMayBeCaptured` are recomputed.
+
+Finally, **`distinct`** is a monotone attribute that a frontend may place on a
+root site to demand that its address differ from every other site's address for
+the whole activation. It is the escape hatch for language guarantees that are
+stronger than the identity rule provides, such as garbage collector roots that
+must remain unique.
+
+## 1.2 The IR surface
 
 ```llvm
-; A root scope: storage identity + live range + access handle.
+; A root scope: storage identity, live range, and access handle.
 %p  = frame.local [64 x i8], align 16 [, distinct]
   store i64 7, ptr %p
   %q = getelementptr i8, ptr %p, i64 8
   call void @use(ptr %p)
 frame.end %p
 
-; Same storage, new lifetime (C++ placement new, union member, refresh):
+; A new lifetime in the same storage, at the same address.
 %s  = frame.local [64 x i8], align 16
-%t  = frame.local [8 x i8], align 8, renew(%s)      ; nested in %s, address = &%s
+%t  = frame.local [8 x i8], align 8, renew(%s)
   store i32 1, ptr %t
 frame.end %t
 
-; New lifetime at an offset inside an existing storage:
+; A new lifetime at a constant offset inside an existing storage.
 %u  = frame.local [64 x i8], align 16
 %v0 = getelementptr i8, ptr %u, i64 16
-%v  = frame.local [16 x i8], align 8, renew(%v0)     ; address = %v0
+%v  = frame.local [16 x i8], align 8, renew(%v0)
 frame.end %v
 ```
 
-Rules of the surface:
+The following rules hold for the surface.
 
-- `frame.local` carries a type, an alignment and an address space like
-  `alloca`; it is a scope *opener*, not an entry-time allocation instruction —
-  the storage is allocated in the frame once per activation, the instruction
-  marks where the lifetime begins (it may sit inside a loop, a branch, a
-  landing pad).
-- `frame.end %p`: `%p` is directly the result of a `frame.local` (no
-  `phi`/`select`/`bitcast`/GEP/`freeze`) or `poison`. There may be several ends
-  for one site (one per exit path). **A missing end widens**: the instance
-  stays live to function exit. An end also ends every live descendant renewal
-  (R-END, `02` §2.2).
-- `renew(%q)`: `%q` is a handle whose token is live (statically: `LiveAt`,
-  §1.4), or a constant GEP of such a handle. The new site is nested in `%q`'s
-  storage, its address is `%q`'s address, its extent must fit in `%q`'s scope,
-  and **every use of the renewal — not only its opener — requires all of its
-  ancestors to be definitely live** (V4). A renewal can therefore never
-  outlive its parent.
-- `distinct` only on root sites (renewals inherit the storage: a root that is
-  never co-located with anything pins its whole family).
-- All accesses, captures, `ptrtoint`s and calls use handles. Address
-  computations (`getelementptr`, `ptrtoaddr`, `ptrtoint`, `icmp`, `select`,
-  `bitcast`, stores of the pointer) are defined on dead handles too.
+- `frame.local` carries a type, an alignment and an address space, like
+  `alloca`. It is a scope opener, not an entry-time allocation: the storage is
+  reserved in the frame once per activation, while the instruction says where
+  the lifetime begins and may sit anywhere in the function, including inside a
+  loop or a branch.
+- `frame.end` takes exactly the result of a `frame.local` or `poison`. It may
+  not take a `phi`, a `select`, a `bitcast`, a GEP or a `freeze`, because the
+  end must identify a unique scope; a pass that cannot preserve this clones or
+  widens the scope instead of repointing the end.
+- `renew` takes a handle of this function, or a constant GEP of one, whose
+  token is definitely live at the renewal point. The renewed extent must fit
+  inside the parent's extent, and every use of the renewal, not only its
+  opener, requires all ancestors to be definitely live.
+- `distinct` appears only on a root site with a non-zero, fixed size.
 
-**C15 (a live range is a value).** Statically distinct live ranges are always
-distinct sites — hence distinct SSA values with fresh provenance. A site
-re-executed by a loop is *one declared range* (one source scope); its dynamic
-instances are distinguished only by their fresh tokens, exactly as a loop
-body's source variable is re-created per iteration. No value ever carries two
-declared ranges.
+Address computations (`getelementptr`, `bitcast`, `ptrtoaddr`, `ptrtoint`,
+`icmp`, `select`, and stores of the pointer) are always defined, including on
+handles whose scopes have ended. Only accesses care about liveness.
 
-## 1.3 The site is the storage identity
+## 1.3 The scope relation
 
-One site = one frame slot per activation. Therefore:
+The scope relation answers "can these two sites be live at the same time?" and
+"is this site definitely live at this instruction?". Both questions are decided
+from the control-flow graph alone, by a three-state reachability per site. The
+states of a site are `0` for "not yet opened", `1` for "open" and `2` for
+"ended". Executing the opener takes `0` to `1`, executing any end takes `1`
+to `2`, and a second opener while the site is already open is a re-entry, which
+the verifier rejects. Because a site has one opener and no re-entry, every
+instance is a single contiguous interval, which is the property the rest of
+this section relies on.
 
-- **All dynamic instances of a site share the address.** A handle from
-  iteration 1 and one from iteration 2 of the same site compare equal at equal
-  offsets, even though their tokens differ; the old one grants no access.
-- **A new lifetime at a possibly different address is a new site** (the
-  layout may still co-locate it with the old one if `¬Overlap`).
-- **A new lifetime at the same address is a `renew`**, whose address is pinned
-  to its operand's.
+For a site `s`, let `Live(s)` be the set of instructions that are reachable
+from the function entry in state `1`. The following definitions are exact, and
+the reasoning is given below them.
 
-This is the whole point of dropping the object: the address identity that used
-to require a value (the `alloca` result) is now a static property of the
-instruction site, and every same-address relation is an explicit `renew`
-chain.
+- **Definitely live at a point.** `LiveAt(s, p)` holds when the instruction
+  `p` is reachable only in state `1`, that is, every execution that reaches `p`
+  has an instance of `s` open. Reachability in states `0` or `2` is a witness
+  that some execution reaches `p` without `s` being open.
+- **Scope overlap between two sites.** `Overlap(a, b)` holds when some
+  execution has an instance of `a` and an instance of `b` open at the same
+  time. This is equivalent to
+  `opener(b) ∈ Live(a) or opener(a) ∈ Live(b)`. To see the equivalence,
+  suppose an execution has both open at some point. Then the later of the two
+  openers on that path executes while the other is already open and has not
+  ended, so that opener belongs to the other site's `Live` set. Conversely, if
+  `opener(b) ∈ Live(a)`, then there is a path on which `a` is open when `b`
+  opens, so both are open at that moment.
+- **Re-entry.** `Reentry(s)` holds when `opener(s)` is reachable in state `1`,
+  which means that some execution reaches the opener while an earlier instance
+  is still open.
 
-## 1.4 Exact static relations
+The reason `LiveAt` is defined this way rather than as "the opener dominates
+`p` and no end dominates `p`" is that the simpler condition is wrong when a
+site has several ends: two ends on exclusive branches can both reach `p`
+without either of them dominating it, and then every execution of `p` finds the
+site already ended. The three-state reachability is exact.
 
-There are no approximate may-facts anywhere in the model. All relations are
-computed from **one 3-state reachability per site**:
+## 1.4 The conflict relation
 
-For a site `s`, label every instruction `q` with the states in which `q` is
-reachable from function entry (state `0` = `s` not yet opened, `1` = open,
-`2` = ended; the opener does `0→1`, any `frame.end` of `s` does `1→2`; with
-re-entry forbidden by V3, `2` is terminal for `s`):
+The conflict relation answers the storage question: if two sites shared bytes,
+could a read through one of them observe a write through the other? A **write**
+is a store, a `memcpy` destination, a `memset` destination or any other
+instruction that changes the shared bytes; a **read** is a load or the source
+of a copy.
 
-```
-Live(s)      = { q | q is reachable in state 1 }
-LiveAt(s,p)  ⇔ p is reachable only in state 1        (all executions of p have s live)
-Overlap(a,b) ⇔ opener(b) ∈ Live(a) ∨ opener(a) ∈ Live(b)
-Reentry(s)   ⇔ opener(s) is reachable in state 1     (forbidden)
-```
+A conflict between two sites exists when some execution reaches a read through
+one site that covers a shared byte and the most recent write to that byte came
+from the other site. This definition is exact, and it is the right one for
+sharing because it also covers writes that are never read by their own site:
+a dead store into one object must not silently overwrite the bytes that the
+other object is about to read.
 
-All four are **exact**:
+The relation is computed exactly. For a candidate pair, a small product
+automaton over the instructions that write or read the bytes that the two
+extents would share tracks three states, namely "no write yet", "the last
+writer is the first site" and "the last writer is the second site"; a read
+through one site while the last writer is the other is the conflict event.
+The automaton has the size of the control-flow graph and is evaluated per
+candidate pair, with caching inside the pass. A conservative may-liveness
+bitset can serve as a negative prefilter, because it can prove that the two
+sites never have values in flight at the same point, but every positive
+answer used by the layout is re-checked with the exact automaton. Section 3 of
+`03` gives the algorithms and their cost.
 
-- if some execution has both live at a point `t`, then along that path the
-  later of the two openers occurs while the other is already open and has not
-  ended before `t` (one contiguous interval per instance), so it lies in the
-  other's `Live` set; conversely, the witnessing path makes both live at that
-  opener;
-- `LiveAt` is exactly "every path to `p` has `s` open": with several ends,
-  "no end dominates `p`" is not sufficient (two ends on exclusive branches can
-  both reach `p`); the 3-state reachability is exact;
-- one opener per site and no re-entry make each instance a contiguous interval,
-  which is what the characterization above relies on.
+## 1.5 Observability
 
-**Cost**: one 3-state BFS per site, `O(V+E)` each, `O(n·(V+E))` per function
-and `O(n·V/64)` words of bitsets; after that every query is `O(1)`. No use
-walking, no per-pair products.
+Observability is the third static fact. A site is observed if any instruction
+in the current IR can learn its address, where the list is deliberately
+conservative: `icmp` with the handle as an operand, `ptrtoint` or `ptrtoaddr`
+of the handle or of a derived pointer, a call that receives the handle and is
+not known not to capture the address, a store of the handle into memory, and a
+return of the handle. Address computations such as `getelementptr` do not
+observe anything by themselves; they just carry the address further.
 
-## 1.5 Placement
+The reason observability is conservative is that an address that escapes
+through memory or through an opaque call may be compared later in a place the
+compiler cannot see. Treating any such escape as an observation is the only
+sound choice without interprocedural reasoning, and `captures(address)`
+narrows it when available.
 
-One placement `Π` is chosen per activation, before any instruction:
+## 1.6 The placement rules
 
-- **M1 (byte and time)** — two sites whose extents share a byte and that are
-  not ancestor/descendant of each other must not be simultaneously live
-  (`Overlap` false). For root sites this is exactly "`Overlap` pairs have
-  disjoint extents"; for a renewal and another site it follows from
-  the parent chain (a renewal is live only inside its ancestors, V4): if a
-  renewal overlapped another site in time, its root would too, so the roots
-  would be disjoint and the renewal's bytes (inside the root) are disjoint from
-  the other site.
-- **M2** — a `distinct` root is disjoint from every other site and from every
-  **live** foreign allocation (globals, heap, dynamic area). A dead foreign
-  address is unconstrained (language-indeterminate).
-- **M3** — the activation's frame is disjoint from globals, live heap, the
-  dynamic-allocation area, and other live activations' frames.
-- **M4** — alignment.
+A **placement** assigns each root site an extent in the activation's frame.
+One placement is chosen for the whole activation, before the first instruction
+executes, and every observation in that execution reads it. A placement is
+valid when all of the following hold.
 
-A `renew` site has no independent placement: its address is its operand's
-address.
+1. **Value rule.** Two sites that conflict, in the sense of section 1.4, have
+   disjoint extents. This is what guarantees that a read through a site can
+   never observe a write through another site that shares its bytes.
+2. **Identity rule.** Two observed sites whose scopes can overlap, that is,
+   with `Overlap(a, b)`, have disjoint extents. This is the language's rule
+   that two live objects have distinct addresses, enforced for exactly those
+   pairs for which the address can be seen.
+3. **Exposure rule.** While the scope of an observed site `e` is live, no
+   other site accesses the bytes that it shares with `e`. The reason is that an
+   address that escaped may be used to access `e`'s bytes at any point while
+   `e`'s scope is live, and such an access must not read or overwrite another
+   object's data.
+4. **`distinct`.** A site marked `distinct` is disjoint from every other site.
+5. **Frames and alignment.** The activation's frame is disjoint from globals,
+   live heap allocations, the dynamic allocation area and other live
+   activations' frames, and every extent respects its alignment.
 
-The machine quantifies over all valid placements; a folded constant is sound
-exactly when M1/M2 force it in all of them. `Overlap` being exact means:
+A renewal does not receive its own extent: its address is its operand's
+address. The rules above apply to the root site of a renewal chain, and the
+containment of the renewal inside its parent's extent and scope is checked
+statically.
 
-- no pair that can be simultaneously live is ever co-located (correctness);
-- every pair that can never be simultaneously live **may** be co-located, and
-  the layout's packing tries to place it there (no conservative relation
-  blocks reuse).
-
-## 1.6 Sharing is value-safe (the reset rule)
-
-`frame.local` (and `renew`) **resets the bytes of its extent to `undef`** on
-every execution. This is what makes M1 sufficient for value correctness: if
-`¬Overlap(a,b)` for two roots and the layout co-locates them, then in any
-execution at most one of the two (and of their families: a renewal is live only
-inside its ancestors, V4) is live at a time; a read through the live root
-happens after its opener (or after a renewal's opener, which also resets the
-read bytes), and any write by the other family either happened before that
-opener (and was reset) or happened while the reading site was not live
-(impossible while it is live). No value can flow from a dead family's bytes
-into a live one's read. (`02` §2.6 L3 proves this.)
+The machine quantifies over all valid placements, so a folded constant is
+correct exactly when the rules force it in every placement. The only
+conservative element of the rules is the identity rule's "observed"; every
+other condition is exact.
 
 ## 1.7 Examples
 
-### `#45725` shape
+### Declared at the top, filled by two loops
 
-```llvm
-%a = frame.local i32
-%b = frame.local i32
-%ra = getelementptr ...        ; use %a
-%rb = ...                      ; use %b
-; %a's and %b's scopes are disjoint, or they overlap:
+```cpp
+void f() {
+  int a[100];
+  int b[100];
+  for (int i = 0; i < 100; ++i) a[i] = i;
+  for (int i = 0; i < 100; ++i) b[i] = i;
+  // no address of a or b is ever taken or compared
+}
 ```
 
-- If the scopes can be simultaneously live (`Overlap`), M1 separates them and
-  `icmp eq` folds to `false`.
-- If they can not, the layout may co-locate them and the comparison is left
-  alone; every observation channel reads the same `Π`, so the program cannot
-  observe the inconsistency the old model produced.
+The frontend emits an honest whole-block scope for each array. Neither site is
+observed, so the identity and exposure rules do not apply. No read through one
+of the arrays can observe a write through the other, because the writes and
+reads of `a` all happen before the writes of `b`, so the two sites do not
+conflict and the value rule permits sharing; the layout is free to place the
+two arrays at the same offset. The frontend needed no escape analysis and no
+early scope ends.
 
-### Overlapping lifetimes (`#132085` shape)
+If the function later reads `a` after the second loop, then that read would
+observe `b`'s most recent write to the shared bytes, the two sites conflict,
+and the value rule forces the objects apart. That is the correct outcome.
 
-Both scopes are live at the same time (`Overlap`), so the layout must separate
-them; no pass may shrink a declared scope of an address-observed site, so the
-first-use-style merge that caused the bug cannot happen.
+### The `#45725` shape
 
-### Inlined self-assignment (the measured 7zip fold)
+```llvm
+%ra = frame.local i32
+%rb = frame.local i32
+; ... the scopes are disjoint in time ...
+%c = icmp eq ptr %ra, %rb
+```
 
-After inlining, the caller's `this` site is live across the inlined region and
-the inlined temporary's site is inside it → `Overlap` → `icmp eq` folds to
-`false`, with no instruction written. The layout separates them in every
-placement, so an out-of-line copy observes `false` too.
+The comparison observes both sites. If `Overlap(%ra, %rb)` holds, the identity
+rule forces them apart, and the comparison can be folded to `false`. If the
+scopes cannot overlap, neither rule forces separation, the comparison is left
+alone, and at run time it reads the placement, which is the same placement that
+every other observation in the execution reads.
 
-### A loop local
+### The `#132085` shape
+
+The accesses interleave, so a read through one site would observe a write
+through the other, the value rule forces separation, and no pass can shrink a
+scope of an observed site to undo it.
+
+### The C5 shape
+
+`p_x = &x; p_y = &y;` where `x` and `y` live in disjoint inner scopes, followed
+by `return p_x == p_y;`. Both sites are observed through the stores. However,
+their scopes cannot overlap, so the identity rule does not fire, and no read
+through one can observe a write through the other, so the value rule permits
+sharing. The final
+comparison reads the placement: it may print `true` when the objects are
+coalesced, and that is permitted by the language, because pointers to objects
+whose lifetimes have ended may compare equal.
+
+### A loop-local
 
 ```llvm
 loop:
@@ -204,25 +279,48 @@ loop:
   br i1 %again, label %loop, label %exit
 ```
 
-One site; a fresh token per iteration; all iterations share the slot's address;
-a handle leaked from iteration *i* cannot access iteration *i+1*'s bytes.
+One site with one scope; every iteration gets a fresh token, while all
+iterations share the slot's address. A handle leaked from an earlier iteration
+can compute addresses but cannot access the later iteration's bytes, because
+its token has ended.
 
-### Refresh with a stable address (Rust, placement new)
+### Placement new and union members
 
-A second `frame.local` for the refreshed variable is a *new site*: the layout
-may co-locate it with the old one (`¬Overlap`) or not; addresses across a
-refresh are only guaranteed equal if the frontend uses `renew` (or an enclosing
-site). This is the explicit encoding of rustc's choice.
+```llvm
+%buf = frame.local [64 x i8], align 16
+%obj = frame.local [16 x i8], align 8, renew(%buf)
+store i64 0, ptr %obj
+frame.end %obj
+```
+
+The renewed site has the buffer's address and a fresh token, and it is nested
+inside the buffer's scope. If the buffer's scope ends while `%obj`'s scope is
+still live, the verifier rejects the program, so a renewal can never outlive
+the storage it uses.
 
 ## 1.8 Boundaries
 
-- **Dynamic allocas / VLAs / `stacksave`-`stackrestore`** are out of the
-  model; they keep the shared semantics (`02` §2.3). A dynamic alloca whose
-  size becomes constant and which is moved to a frame slot becomes a site; the
-  promotion must give it a scope (a `renew`-style reset per former execution
-  point) and preserve old address facts (`05` §5.4).
-- **Foreign storage** (`byval`, `sret`, arguments, globals, heap) is the
-  shared model; comparisons against it do not fold (`04` F5b/F9).
-- **Non-integral pointers / ptrauth / CHERI** are out of scope.
-- **Sub-extents** do not exist: a site is atomic; field-level lifetimes are
-  separate sites (address-unobserved objects) or `renew` chains.
+- **Dynamic allocations.** `alloca` with a run-time size, `alloca` outside the
+  entry block, and the `stacksave` and `stackrestore` region are outside the
+  model. They keep the shared semantics: each execution allocates fresh
+  storage, the storage is disjoint from the static frame while live, and no
+  site, scope or `renew` is attached to it. A dynamic allocation may be
+  promoted to a site only when its per-instance address is not observable, as
+  described in `05` section 5.4.
+- **Foreign storage.** `byval` arguments, `sret` return slots, globals, heap
+  allocations and pointers coming from opaque calls follow the shared memory
+  model. The model contributes no new facts about them; a comparison against
+  them is folded only through the permanent cross-class facts described in
+  `04`.
+- **Sub-extents.** A site is atomic. A lifetime that covers only part of an
+  aggregate is expressed either by a separate site (which the frontend or a
+  splitting pass creates for an unobserved object) or by a renewal at a
+  constant offset inside an existing storage.
+- **Zero-size and variable-size types.** A site must have a fixed, non-zero
+  size. Zero-size objects have no observable identity and are left in the
+  shared model; scalable vector types are rejected.
+- **Address spaces.** Sites of different address spaces are placed
+  independently and are never related by `Overlap`, value conflicts or
+  renewals.
+- **Non-integral pointers, pointer authentication, CHERI.** These are part of
+  the shared model and are out of scope here.

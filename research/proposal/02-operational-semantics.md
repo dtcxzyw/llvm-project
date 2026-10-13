@@ -1,388 +1,405 @@
 # 02 — Operational Semantics
 
-A stepwise abstract machine for the IR of `01`. Sections: configuration,
-step rules, UB/poison, transformation contract, stability lemmas, worked
-traces.
+This document defines the abstract machine that gives meaning to the IR of
+`01`. The machine is stepwise: it has an explicit configuration, one rule per
+instruction form, and a single choice of stack layout per activation. The
+machine is the normative definition of the model; the verifier and the
+transformations in the later documents are checked against it.
 
-## 2.1 Configuration
+## 2.1 Configurations
 
-```
-⟨ K, μ, ξ, π, ιn ⟩
-```
+A configuration is a tuple `⟨K, μ, ξ, π, ιn⟩`.
 
-- **K** — call stack of **activations**; an activation is
-  `α = ⟨ f, Π, λ, ρ, ιn ⟩`:
-  - `Π : RootSite(f) → [lo, hi)` — the placement, chosen once at activation
-    entry (`renew` addresses are derived, not placed);
-  - `λ : Site(f) → InstanceToken?` — the live instance of each site;
-  - `ρ` — SSA environment; `ιn` — program point.
-- **μ** — memory: `(activation, root site, byte offset) → undef | byte`;
-  heap and globals follow the shared model.
-- **ξ** — the exposure map for `ptrtoint`/`inttoptr`: addresses → sets of
-  admitting instance tokens, with a snapshot generation (as in `llubi`).
-- **π** — current thread.
+- `K` is the call stack of **activations**. An activation is a tuple
+  `⟨f, Π, λ, ρ, ιn⟩`, where `f` is the function, `Π` is the placement chosen at
+  entry, `λ` maps every range site of the function to the token of its live
+  instance or to nothing, `ρ` is the SSA environment, and `ιn` is the program
+  point. The placement maps every root site to a half-open extent
+  `[lo, hi)`; a renewal site has no entry of its own and uses its operand's
+  address.
+- `μ` is memory, mapping `(activation, root site, byte offset)` to either a
+  byte or `undef`. Heap and global memory are the shared model's and are not
+  described further here.
+- `ξ` is the exposure map used by `ptrtoint` and `inttoptr`. It maps an
+  address to the set of instance tokens that admit accesses to that address,
+  together with a snapshot generation, exactly as in `llubi`.
+- `π` is the current thread.
 
-Values: a pointer is `Ptr(⟨inv, root, token?, off⟩)`, where `inv` is the owning
-activation, `root` a root site, `token` the instance whose token admits access
-(absent for foreign pointers), and `off` a constant offset.
-`addr = Π(root).lo + off` for stack handles; renew handles resolve to their
-operand's root and offset.
+A pointer value is a tuple `⟨inv, root, token, off⟩`, where `inv` is the owning
+activation, `root` is a root site, `token` is the instance token that admits
+accesses (absent for foreign pointers and for wildcard pointers), and `off` is
+a constant offset. Freshness belongs to the token; the address is
+`Π(root).lo + off`, which is defined for every handle, including handles whose
+instance has ended.
 
 ## 2.2 Step rules
 
 ### R-ENTRY
 
-Push an activation. Choose `Π` nondeterministically among the placements
-satisfying M1–M4 (`01` §1.5), with `Overlap` computed exactly from the function
-(`01` §1.4). Bind handles as they are produced. This is the only address
-nondeterminism, chosen once.
+To enter a function, push an activation and choose `Π` nondeterministically
+from all placements that satisfy the five rules of `01` section 1.6. This is
+the only address nondeterminism of the model, and it is resolved once per
+activation, so every observation in the execution reads the same placement.
 
 ### R-LOCAL
 
-`%p = frame.local T, align A`:
+For `%p = frame.local T, align A`, where the site is `s`:
 
-1. if the site's token is live (re-entry, forbidden statically by V3) → UB;
-2. fresh token `ι`; `λ(site) := ι`;
-3. **reset** `μ` on the site's extent to `undef`;
-4. bind `%p` to `Ptr(⟨f, site, ι, 0⟩)`.
+1. if `λ(s)` is not empty, the site is being re-entered while an instance is
+   live; the verifier rejects this statically, and dynamically it is undefined
+   behaviour;
+2. create a fresh token `ι` and set `λ(s) := ι`; nothing is written to memory,
+   because the model does not reset the bytes of a new lifetime;
+3. bind `%p` to `Ptr(⟨f, s, ι, 0⟩)`.
+
+The absence of a memory write is deliberate. A new lifetime that reads bytes
+before writing them reads `undef` in the source, and any concrete value that a
+shared slot happens to contain is a refinement of `undef`, so no reset is
+needed and the instruction has no memory effect.
 
 ### R-RENEW
 
-`%t = frame.local T, align A, renew(%q)` with `%q = Ptr(⟨f, root, ιq, offq⟩)`:
+For `%t = frame.local T, align A, renew(%q)` with
+`%q = Ptr(⟨f, root, ιq, offq⟩)`:
 
-1. `ιq` must be live (`λ` of the owning activation maps the site to it);
-   otherwise **UB** (statically rejected when not `LiveAt`, V4);
-2. fresh token `ι`; `λ(t_site) := ι`;
-3. reset `μ` on `[offq, offq+|T|)` of `root` to `undef`;
-4. bind `%t` to `Ptr(⟨f, root, ι, offq⟩)`.
+1. `ιq` must be the live token of its site, that is, `λ` of the owning
+   activation must map the site to `ιq`; otherwise the instruction is undefined
+   behaviour. The verifier rejects programs in which the parent is not
+   definitely live at all uses;
+2. create a fresh token `ι` for the renewal site and set `λ` accordingly;
+3. bind `%t` to `Ptr(⟨f, root, ι, offq⟩)`, so the renewed lifetime has the
+   operand's address and its own provenance.
 
 ### R-END
 
-`frame.end %p` with `%p = Ptr(⟨f, root, ι, off⟩)` whose token belongs to a site
-`t`:
+For `frame.end %p` with `%p = Ptr(⟨f, root, ι, off⟩)` belonging to site `s`:
 
-- if `λ(t) = ι` → `λ(t) := none`, **and additionally every live descendant
-  renewal of `t` ends** (recursively);
-- otherwise (already ended, or `poison`) → no-op. Bytes are not touched.
+- if `λ(s) = ι`, set `λ(s)` to nothing and also end every live descendant
+  renewal of `s`;
+- otherwise the end is a no-op, which covers ending an instance twice and
+  ending `poison`.
 
-Ending an ancestor therefore cannot leave a renewal live; together with V4
-(every renewal use requires its ancestors live) a renewal family is live only
-while its root is live.
+Memory is not touched: ending a scope invalidates accesses, not bytes. The
+recursive part is what guarantees that a renewal can never stay live after its
+parent has ended.
 
-### R-LOAD / R-STORE
+### R-LOAD and R-STORE
 
-`%p = Ptr(⟨inv, root, ι?, off⟩, a)`:
+For a pointer `Ptr(⟨inv, root, ι, off⟩, a)`:
 
-- `ι ≠ none`: admitted iff the owning activation's `λ` maps the token's site to
-  `ι` **and** `[off, off+size)` lies inside the token's scope extent;
-- foreign pointer (`ι = none`, not a wildcard): shared model;
-- wildcard (`inttoptr`): admitted iff `ξ` records an exposed token at `a` that
-  is live at the access.
+- if `ι` is present, the access is admitted exactly when the owning activation,
+  which is `inv`, maps the token's site to `ι`, and when the accessed range
+  `[off, off+size)` lies inside the token's scope extent;
+- if `ι` is absent and the pointer is a foreign pointer, the shared model's
+  rules apply;
+- if `ι` is absent and the pointer is a wildcard produced by `inttoptr`, the
+  access is admitted exactly when `ξ` records an exposed token at `a` that is
+  live at the moment of the access.
 
-Admitted → a load returns the bytes (unwritten bytes `undef`), a store writes.
-Not admitted → **load: poison; store/atomic: UB**. Atomics use the same test.
+An admitted load returns the bytes, with unwritten bytes reading `undef`. An
+admitted store writes. A load that is not admitted is `poison`, and a store or
+an atomic operation that is not admitted is undefined behaviour. Atomic
+operations use the same admission test; atomicity itself is the shared model's.
 
-### R-GEP / R-BITCAST / R-SELECT / R-PHI / R-FREEZE
+### R-GEP and the pure operations
 
-Pure: keep `⟨inv, root, token, off⟩` (GEP adds a constant offset). `freeze` of
-a `poison` pointer yields some fixed foreign value. Nothing consults liveness.
+`getelementptr`, `bitcast`, `ptrtoaddr`, `select`, `phi` and `freeze` are pure.
+They preserve the tuple and, for a GEP, add a constant to the offset. They
+never consult liveness, so moving an address computation across an opener or an
+end is always legal. `freeze` of a `poison` pointer produces some fixed foreign
+value.
 
 ### R-ICMP
 
-Compares `addr` values as integers (`ptrtoaddr` semantics). Two handles of one
-root compare by offsets regardless of token state; two handles of different
-roots compare by the placement; dead tokens do not change the answer.
+`icmp` compares the integer addresses. Nothing else is consulted, so two
+handles of one root site compare by their offsets regardless of whether their
+tokens are live, and two handles of different root sites compare by the
+placement.
 
-### R-PTRTOINT / R-PTRTOADDR
+### R-PTRTOINT, R-PTRTOADDR, R-INTTOPTR
 
-`ptrtoint` yields `addr` and records in `ξ` the tokens admitting that address
-now: for a stack handle, its token (if live) or the tokens live at the
-exposure; a foreign pointer follows the shared model. `ptrtoaddr` yields the
-integer and records nothing.
+`ptrtoint` yields the address and records in `ξ` the tokens that admit that
+address at the moment of the exposure: the pointer's own token when it has one,
+or the tokens that are live at the exposure when the pointer is an address-only
+handle. `ptrtoaddr` yields the same integer and records nothing. `inttoptr`
+produces a wildcard pointer whose accesses are admitted exactly when some
+recorded token at the address is still live, so an integer exposed while an
+object was dead grants no access to the later lifetimes of that object. This is
+the rule that closes the `#230810` family.
 
-### R-INTTOPTR
+### R-CALL, R-RET, R-UNWIND, R-SUSPEND, R-LONGJMP
 
-`Ptr(wildcard(snapshot), i)`: access admitted iff some recorded token at that
-address is live; an integer exposed while a site was dead grants no access to
-its later instances. This is the `#230810` rule.
+A call pushes a new activation with its own placement; handles passed across
+the call keep their owning activation and token, so accesses in the callee are
+admitted exactly while the caller's instance is live.
 
-### R-CALL / R-RET / R-UNWIND / R-SUSPEND / R-LONGJMP
+A return ends every instance of the returning activation and releases its
+frame. Addresses of dead handles stay defined for address computation.
 
-- Call: new activation, own `Π`; handles keep `⟨inv, root, token⟩`, so callee
-  accesses are admitted while the caller's instance is live.
-- Return: all instances of the activation end; frame released; addresses of
-  dead handles remain defined.
-- Unwind: frames pop innermost-first; landing pads keep `Π` and `λ`; cleanup
-  code runs the `frame.end`s it has; missing ends widen (sound).
-- Coroutine suspend: `Π, λ, μ, ξ` preserved; a scope across a suspend keeps its
-  handle and address.
-- `returns_twice`/`longjmp`: a `longjmp` does not execute intervening ends;
-  it resumes the continuation of the `setjmp` call. Because the resumption is
-  not a CFG edge, the machine and the verifier are **totally conservative** in
-  any function containing a `returns_twice` call:
-  - for V3/`Overlap`, a synthetic edge is added from every call instruction
-    (any call may `longjmp`) to the continuation of every `returns_twice` call
-    in the function; a site whose opener can be re-entered through such an edge
-    is rejected (the producer widens it);
-  - the layout merges nothing across such a call: with the synthetic edges,
-    every scope that can be open at the call is `Overlap` with every scope
-    opened on a path from the `setjmp` continuation;
-  - a `longjmp` that resumes with an instance live and then re-enters an
-    opener is UB (R-LOCAL step 1), which is the C "indeterminate" region.
-  Rare, defined, and cheap.
+Unwinding pops activations from the innermost outward. Landing pads in the
+catching activation keep their placement and their `λ`, and cleanup code runs
+the ends it contains. A scope without an end on a cleanup path widens to the
+function exit, which is always sound because it only makes accesses valid for
+longer.
+
+A coroutine suspend preserves the placement, the `λ` map, memory and the
+exposure map, so a scope that spans a suspend keeps its handle, its address and
+its validity across the suspend.
+
+`setjmp` and `longjmp` are handled conservatively and totally. A function that
+contains a `returns_twice` call gets a synthetic control-flow edge from every
+call instruction, since any call may `longjmp`, to the continuation of every
+`returns_twice` call in the function. The scope relation and the verifier are
+computed with those edges, so a scope whose opener could be re-entered this way
+is rejected and must be widened. In addition, the layout merges nothing across
+such a call, because every scope that can be open at the call is treated as
+overlapping every scope opened between the `setjmp` and the call.
 
 ### R-DYNALLOCA
 
-Dynamic allocas (non-constant size, `stacksave`/`stackrestore`) are the shared
-model, unchanged: runtime-sized storage in the activation's dynamic area,
-disjoint from the static frame while live. They carry no scopes, no `distinct`,
-and participate in no fold except the permanent cross-class fact
-(`04` §4.1 item 5).
+An `alloca` with a run-time size, an `alloca` outside the entry block, and the
+`stacksave` and `stackrestore` region are the shared model. They allocate
+storage in the activation's dynamic area, which is disjoint from the static
+frame while live, and they carry no scopes, no `distinct` and no renewals.
+They participate in no fold except the permanent cross-class fact described in
+`04`.
 
 ### Remaining forms
 
-| Form | Rule |
-| --- | --- |
-| atomics (`atomicrmw`, `cmpxchg`, atomic load/store) | R-LOAD/R-STORE admission; atomicity is the shared model's |
-| vectors of pointers | values are lane-wise; no cross-site fold (no constant per-lane fact) |
-| `memcpy`/`memmove`/`memset`/`memcmp` | byte-wise accesses through the given handles |
-| `addrspacecast`, `inttoptr`, masked `ptrmask` | foreign values; shared model |
-| GC statepoints, `inalloca`, `swifterror`, MSVC EH | out of scope, shared model |
-| inline asm | opaque call; never folded |
+The remaining instruction forms do not need separate rules. Atomics use the
+load and store admission test. Vectors of pointers are values whose lanes
+behave like the scalar case, and no cross-site fold is performed on them.
+`memcpy`, `memmove`, `memset`, `memcmp` and similar operations are byte-wise
+loads and stores through the pointers they are given. `addrspacecast`, masked
+`ptrmask` and `inttoptr` produce foreign values governed by the shared model.
+Garbage collector statepoints, `inalloca`, `swifterror` and MSVC exception
+handling are out of scope. Inline assembly is an opaque call for the purposes
+of address observation and is never folded across.
 
-## 2.3 UB, poison, defined
+## 2.3 Undefined behaviour, poison and defined results
 
 | Situation | Result |
 | --- | --- |
-| access through a live token, in extent | defined (unwritten bytes `undef`) |
-| load through a dead/foreign token | **poison** |
-| store/atomic through a dead/foreign token | **UB** |
-| address computation (`gep`, `ptrtoint`, `ptrtoaddr`, `icmp`, `select`) on any handle | defined; the placement's address |
-| `frame.end` on a dead/foreign handle | no-op |
-| `<opener>` reached with the site already live (re-entry) | UB; V3 rejects statically |
-| `renew` whose operand is not live | UB; V4 rejects statically when not `LiveAt` |
-| wildcard access with no live recorded token | UB |
-| two observations of one address relation in one execution | identical (one `Π`) |
+| Access through a live token, inside the extent | Defined. Bytes that were never written read `undef`. |
+| Load through a token whose instance has ended, or through a foreign pointer | `poison` |
+| Store or atomic operation through such a pointer | Undefined behaviour |
+| Address computation (`gep`, `ptrtoint`, `ptrtoaddr`, `icmp`, `select`) on any handle | Defined; the value is the placement's address |
+| `frame.end` on a dead or foreign handle | No-op |
+| Re-entering an opener while the site is live | Undefined behaviour; the verifier rejects it statically |
+| A renewal whose parent is not live | Undefined behaviour; the verifier rejects it statically |
+| A wildcard access with no live exposed token | Undefined behaviour |
+| Two observations of one address relation in one execution | Identical, because there is one placement |
 
-## 2.4 Transformation contract
+## 2.4 The transformation contract
 
-`P → P'` is sound iff `Beh(P') ⊆ Beh(P)`, where `Beh` quantifies over all valid
-placements and `undef`/wildcard nondeterminism.
+A transformation from program `P` to program `P'` is sound when every
+behaviour of `P'` is a behaviour of `P`, where behaviours are the observable
+results under all valid placements and all `undef` and wildcard
+nondeterminism. The rules below are the concrete obligations implied by this
+definition.
 
 ### 2.4.1 Folds
 
-A comparison of two pointers that resolve to `(root, constant offset)`:
+A comparison of two pointers that resolve to `(root, constant offset)` is
+handled as follows.
 
-1. same root → constant by offsets (`true` for equal, `false` for different);
-2. different roots, both derived pointers **in bounds** of their extents
-   (`0 ≤ off` and `off + access size ≤ extent`, never one-past-the-end) →
-   `false` iff `Overlap(root1, root2)`; otherwise no fold. Out-of-bounds
-   derived addresses are not constrained by M1 (an extent's neighbor is not
-   protected) and never fold;
-3. different roots where either is `distinct` → `false` (in bounds) against
-   another site; against a **dead** foreign pointer, no fold;
-4. either operand foreign / `poison` / unresolvable → `poison` for
-   `poison`/`undef`, no fold for foreign;
-5. cross-class against a permanent class (global, live heap with allocation
-   disjointness, dynamic alloca) → `false` (in bounds); argument storage
-   (`byval`, `sret`) is deferred to inlining;
-6. vectors → no cross-site folds; `phi`/`select` arms must all agree.
+1. If both resolve to the same root, the result is decided by the constant
+   offsets: equal offsets give equality, different offsets give inequality, and
+   the relational predicates compare the offsets. This is pure arithmetic on a
+   single contiguous extent and needs no side conditions.
+2. If they resolve to different roots and both derived pointers are in bounds
+   of their sites, then `icmp eq` folds to `false` exactly when `Overlap` holds
+   for the two scopes. The comparison itself observes both sites, so the
+   identity rule forces them apart in every placement, and the fold is
+   correct in every execution. Conversely, when `Overlap` does not hold, the
+   placement may co-locate the sites, so no fold is allowed.
+3. If either pointer is out of bounds or one-past-the-end, no fold is
+   performed, because the placement's separation protects extents, not the
+   bytes adjacent to them.
+4. A site marked `distinct` folds `eq` to `false` against every other site, in
+   bounds.
+5. A comparison against a permanent foreign class, namely a global, a live
+   heap allocation with allocation disjointness, or a dynamic allocation,
+   folds `eq` to `false` in bounds. Comparisons against `byval` and `sret`
+   storage and against other foreign pointers are not folded before inlining.
+6. A `poison` operand makes the comparison `poison`. `undef` is the shared
+   model's `undef` and contributes no stack fact.
+7. Vector comparisons and zero-size comparisons are not folded across sites.
 
-A fold **creates no instruction and leaves no state**. Read-only analyses may
-perform it. Same-root offset folds are pure arithmetic.
+A fold creates no instruction and leaves no state. Read-only analyses may
+perform it.
 
 ### 2.4.2 Extending a scope
 
-Opening earlier, ending later, deleting an end: always sound. Accesses become
-more defined; `Overlap` can only grow (more M1 separation); no fold is
-affected.
+Opening a scope earlier, closing it later, or deleting an end is always sound.
+It makes more accesses valid, it can only increase scope overlap, and it never
+removes a fact that a fold used.
 
 ### 2.4.3 Shrinking a scope
 
-Opening later / ending earlier is allowed only when **both** hold:
-
-1. the removed part contains no access and no opener of a `renew` child;
-2. the site is **address-unobserved**: no surviving `icmp`/`ptrtoint`/
-   `ptrtoaddr` of a derived handle, no address-capturing call, no escaping
-   store of a handle, no `renew` operand that would be invalidated.
-
-Condition 2 is where the language's "live objects are distinct" lives: the
-only channel that could reveal a vanished `Overlap` is an observation, and
-observations keep the site observed. The stability argument is Lemma L4.
+Closing a scope earlier or opening it later is allowed only when both
+conditions hold. First, the removed part must contain no access through the
+site's handles and no opener or end of a renewal that depends on the site.
+Second, the site must be address-unobserved in the current IR: no surviving
+`icmp`, `ptrtoint`, `ptrtoaddr`, capturing call, escaping store or return of a
+handle. Condition two is exactly the monotonicity rule: removing an overlap of
+an observed site could turn a comparison that the language requires to be
+`false` into one that may be `true`. Unobserved sites carry no such
+requirement, which is why they may be narrowed.
 
 ### 2.4.4 Splitting and merging sites
 
-- **Split** (one site becomes several): allowed only if the site is
-  address-unobserved and no `renew` depends on it; the pieces are new sites
-  with fresh scopes; every access of the original is rewritten (use closure).
-- **Identity merge** (RAUW one root into another): both unobserved, equal
-  constant size, `¬Overlap`; the survivor takes `distinct` if either had it;
-  accesses are rewritten at the same offsets.
-- **Deleting a site**: allowed when it has no uses at all (no accesses, no
-  scopes, no renews). Deleting an unused opener/end pair is a shrink and must
-  satisfy 2.4.3.
+An independent split replaces one site by several sites and is allowed only
+when the original site is unobserved and no renewal depends on it. The pieces
+are new sites with fresh scopes, and every access of the original is rewritten
+to one of the pieces. A merge replaces one root site by another and is allowed
+only when both sites are unobserved, have equal constant size, and are not
+value-conflicting; accesses are rewritten at the same offsets and the survivor
+keeps `distinct` if either site had it. Deleting a site is allowed when it has
+no uses at all; deleting an unused opener and end pair is a shrink and needs
+the conditions of 2.4.3.
 
 ### 2.4.5 Inlining
 
-- Clone sites and scopes of the callee; the cloned scopes live inside the
-  inlined region.
-- **Preserve cross-frame facts.** The source machine guarantees (M3) that no
-  address inside a live caller frame equals an address inside the callee's
-  frame, and that guarantee does not depend on how the callee obtained the
-  caller address. The inliner therefore uses the **reachability closure**: if
-  the callee body contains *any* address observation involving a pointer that
-  is not one of its own sites (a comparison, `ptrtoint`/`ptrtoaddr`, capture,
-  store, or return of such a pointer — including one loaded from memory,
-  passed through a global, or reconstructed from an integer), then **every
-  address-observed caller site** is extended over the inlined region (a sound
-  extension, 2.4.2). Each such site then `Overlap`s every cloned callee site,
-  and M1 preserves all source cross-frame inequalities structurally; no
-  constraints and no per-pair enumeration. `captures(address)` narrows which
-  caller values the callee can actually reach.
-- If the callee contains no such observation, no cross-frame relation was
-  observable and nothing needs preservation.
-- If an extension would be unbounded (e.g. its end sits in a loop), the
-  fallback is to mark the cloned callee sites that are compared/captured
-  `distinct` (coarser: those sites stop sharing).
-- Scopes live at a return get ends on the exit paths; if impossible
-  (`musttail`, critical edges), the scope widens.
-- A callee site whose address escapes (stored/returned) keeps its scope; the
-  caller treats it as a normal cloned site.
+Inlining clones the callee's sites and scopes, and the cloned scopes live
+inside the inlined region. The source program guarantees through the frame
+rules that anytime the callee runs, an address in the caller's frame differs
+from an address in the callee's frame. That guarantee must survive the merge,
+including when the callee obtained a caller address indirectly through memory
+or through an integer.
+
+The rule is a reachability closure. If the callee body contains any address
+observation of a pointer that is not one of the callee's own sites, then the
+inliner extends the scope of every observed caller site over the inlined
+region. Extending is always sound, and after the extension every cloned callee
+site overlaps every such caller site, so the identity rule preserves the
+source's cross-frame inequalities. If the callee contains no such observation,
+there was no cross-frame fact to preserve. When an extension would be
+unbounded, for example because the site's end sits in a loop, the fallback is
+to mark the cloned callee sites that are compared or captured `distinct`,
+which is coarser but always sound. Scopes that are live at a return get ends on
+the exit paths, and if an end cannot be inserted the scope is widened instead.
 
 ### 2.4.6 Other transformations
 
-- **Late-created sites** (unrolling, SROA pieces, promotion of dynamic
-  allocas): created with explicit scopes at their region; accesses rewritten to
-  the handle. **Cloning a site creates a new identity**: a transformation that
-  duplicates a site (loop unrolling, versioning, block duplication,
-  JumpThreading) must preserve the source's address relations. If the site's
-  address or the equality of its instances is observable, the transformation
-  keeps **one** site (with extra ends per clone) or hoists a root and opens a
-  `renew` per clone — `renew` keeps the address. If the site is
-  address-unobserved, cloning into independent sites is fine (the layout may
-  still co-locate them).
-- **Storage-class changes** (heap-to-stack, byval materialization): a pass that
-  changes the class of storage must preserve the permanent cross-class facts
-  the old class justified: give the resulting site `distinct` or ensure the new
-  scopes cover the observations. Moving storage *out* of the frame (stack to
-  heap/coroutine) adds allocation-disjointness facts (a refinement); moving it
-  *into* the frame can remove the "dead foreign addresses are unrelated" fact
-  and therefore needs `distinct` or coverage.
-- **Outlining / code extraction**: extracted sites live in the new function;
-  caller handles passed in become foreign (argument) pointers. Because
-  placements are fixed per activation and never change, a frame that was ever
-  live together with the caller's frame remains a disjoint extent afterwards,
-  so outlining *adds* M3 disjointness facts: a refinement (L6). (Inlining,
-  which removes them, is 2.4.5.)
-- **Coroutine splitting**: an object whose address lives across a suspend moves
-  to the coroutine frame and **leaves the stack model** (heap-like allocation
-  with allocation-disjointness). Its scopes are rebuilt where opener and
-  accesses land in one split function (with valid ends); otherwise they are
-  dropped and the handle is the address carrier. The splitter must not leave a
-  scope spanning two split functions.
-- **Sanitizers / SafeStack**: the model site stays the `frame.local`; a pass
-  may redirect the physical storage but may not mint a model site from a call
-  result or drop a scope silently. Per-byte shadow state over co-located scopes
-  is conservative (the instrumentation brackets the union of their extents).
+Cloning a site creates a new identity. Loop unrolling, versioning, block
+duplication and similar transformations must therefore preserve the source's
+address relations: if the site is observed, the transformation keeps one site
+with additional ends or hoists a root and opens a renewal per clone, since a
+renewal keeps the address; if the site is unobserved, cloning into independent
+sites is allowed.
 
-## 2.5 Worked traces
+A pass that changes the storage class of an allocation must preserve the facts
+the old class justified. Moving storage out of the frame, for example to a
+coroutine frame, adds disjointness facts and is a refinement. Moving storage
+into the frame can remove the fact that a foreign address is unrelated to the
+frame, so the pass must either mark the resulting site `distinct` or ensure
+that the scopes and observations still justify every comparison that was
+previously folded.
 
-### 2.5.1 `#45725` (disjoint scopes)
+Outlining and code extraction move sites into a new function. Because
+placements are fixed per activation and never change, a frame that was live at
+the same time as the caller's frame remains a disjoint extent afterwards, so
+outlining adds disjointness facts and is a refinement.
 
-The two sites' `Overlap` is false, so no fold happens; the direct comparison
-and an opaque `@compare` both read the one placement. Consistent under every
-placement; the old `f(true); f(false)` pair cannot be produced.
+For coroutines, an object whose address lives across a suspend moves to the
+coroutine frame and leaves the stack model. Its scopes are rebuilt where the
+opener and the accesses land in a single split function, and otherwise they are
+dropped and the handle remains the address carrier. For sanitizers, the model
+site remains the `frame.local` and the scope is the poison and unpoison region;
+a pass may redirect the physical storage, but it may not fabricate a site from
+a call result and may not drop a scope silently.
 
-### 2.5.2 `#132085` (overlapping scopes)
+## 2.5 Stability
 
-`Overlap` is true → M1 forces separation; no pass may move an end earlier
-(2.4.3), so the first-use-style merge is impossible. The comparison folds to
-`false` (exact fact).
+The following lemmas justify the claim that a fold never needs a witness.
 
-### 2.5.3 `#169361` (fold then delete the overlap)
+**Lemma 1 (one address state).** The placement is chosen at activation entry
+and never changes, so every channel reads the same addresses.
 
-With exact `Overlap`, "overlap in a never-executed block" is simply not an
-overlap (no execution has both live), so nothing folds and nothing is
-invalidated. If the block *is* executed, the pair is genuinely overlapping and
-the fold is an exact fact; deleting the block later is a shrink of an observed
-site (a comparison observed it) and is rejected or keeps both sites observed.
-No separate instruction is needed.
+**Lemma 2 (folds are exact facts).** Every fold uses either offset arithmetic
+on one root or `Overlap` plus the in-bounds condition. Neither depends on any
+state that a later transformation maintains.
 
-### 2.5.4 `#131927` (deleting an empty range pair)
+**Lemma 3 (sharing is safe).** Suppose two roots are co-located. The value
+rule says they do not conflict, so no read through one of them observes a
+write through the other. For accesses made through wildcard pointers, the
+exposure rule says that while the scope of an observed site is live, no other
+site accesses the shared bytes, so a wildcard access reaches only bytes that
+the observed site itself wrote, or bytes that the source left `undef`. In both
+cases a read can observe a foreign value only where the source would have
+read `undef`, which is a refinement.
 
-Deleting an opener/end pair is a shrink: allowed only for address-unobserved
-sites with no removed access. Folds are unaffected: they are exact facts of the
-old program and no surviving observer can contradict them (L4).
+**Lemma 4 (a fold cannot be contradicted).** Suppose a comparison was folded
+using `Overlap`. If any instruction that observes the two sites survives, then
+both sites are still observed, and the identity rule still forces them apart,
+so the folded value agrees with every surviving observation. If no observation
+survives, then no execution can distinguish the folded value from a comparison
+result, because there is no channel left through which the two addresses can be
+related. A transformation cannot create a new comparison of two existing
+pointers: the only decomposition, an `icmp` of a `select`, presupposes the
+original comparison, integer re-fusion only re-reads an existing exposure, and
+SCEV combines facts that already exist.
 
-### 2.5.5 `#230810` (exposure across a refresh)
+**Lemma 5 (inlining preserves cross-frame facts).** The closure rule of 2.4.5
+extends every observed caller site over the inlined region, so every cloned
+callee site overlaps every caller site whose address the callee could reach,
+and the identity rule keeps them apart.
 
-A `ptrtoint` records the live tokens at the exposure; after the scope ends and
-a fresh instance opens (a `renew` or a new site), the old integer still carries
-the dead token and admits nothing. `inttoptr(ptrtoint(%p))` works while the
-instance is live and dies with it.
+**Lemma 6 (outlining is a refinement).** A frame is a fixed extent, so a frame
+that was disjoint from the caller's frame while both were live remains disjoint
+afterwards. The target therefore has at least as many disjointness facts as the
+source.
 
-### 2.5.6 The inlined self-assignment
+## 2.6 Worked traces
 
-The caller's `this` site and the inlined temporary's site are both live at the
-comparison → `Overlap` → `false`. The inliner writes no constraint; the out-of-
-line copy of the comparison (if any) reads the same placement.
+### 2.6.1 `#45725`
 
-## 2.6 Stability lemmas
+Two disjoint scopes are compared. If the scopes cannot overlap, the comparison
+is not folded and reads the placement, so the direct comparison and any opaque
+comparison agree; the program can print `false false` or `true true`, but never
+the mixed pair that the old model produced.
 
-**L1 (one address state).** `Π` is chosen at activation entry and never
-changes; every channel reads it. Repeated observations agree.
+### 2.6.2 `#132085`
 
-**L2 (folds are exact facts of the program).** A fold uses only `Overlap` (a
-property of the CFG) or same-root arithmetic (a property of the site). No fold
-depends on anything a later transformation can weaken without being observable.
+The two values are live at the same time, so the value rule forces the objects
+apart, and the first-use shrink that caused the bug is not part of this model.
+The comparison folds to `false` because `Overlap` holds.
 
-**L3 (sharing is value-safe).** With `¬Overlap(a,b)` for two roots and
-co-location, no value flows across the dead family's bytes. Proof: take any
-execution and any read of a byte `β` through site `S` at time `t`. `S` is live
-at `t`; let `t0` be the opener of the instance that is live at `t` (for a
-renewal, the reset it performs covers `β` when `β` is in its extent; for a root
-or an ancestor, likewise for its own extent). Any write to `β` by a site `W` of
-another root family at time `t1 ∈ (t0, t)` would make `S`'s root and `W`'s root
-simultaneously live at `t1` (both instances live), i.e. `Overlap` true,
-contradicting that the roots were co-located (M1 forbids co-locating an
-`Overlap` pair). Any write before `t0` to the extent was reset by that opener.
-Renewals cannot outlive ancestors (V4, R-END), so no descendant write can slip
-past the reset either. ∎
+### 2.6.3 `#169361`
 
-**L4 (a fold cannot be contradicted).** A cross-root fold uses only `Overlap`
-(in bounds); a same-root fold uses only constant offsets. If a surviving
-instruction observes the address relation of the two roots (an
-`icmp`/`ptrtoint`/`ptrtoaddr`/capture/store of a handle), both roots are
-address-observed, and 2.4.3 forbids shrinking either (the only way to remove
-`Overlap`) and 2.4.4 forbids splitting a root (the only way to change its
-offsets). If no such instruction survives, no execution can observe the
-relation the fold replaced, so the folded value is consistent with every
-surviving observation. Therefore no fold needs a witness. New observations are
-not created out of nothing: an `icmp` decomposition (`icmp` of a `select`)
-presupposes the original comparison; `ptrtoint`-refusion only re-reads an
-existing exposure, which is itself an observation; SCEV only combines facts
-that already exist.
+The overlap that the fold used lives in a later block. If the fold happened,
+the comparison observed both sites; if the block is later deleted, the two
+sites may have become unobserved, and then no surviving channel relates their
+addresses, so the folded value cannot be contradicted. If the scopes still
+overlap and an observation survives, the identity rule still forces the
+separation.
 
-**L5 (inlining preserves cross-frame facts).** The closure rule of 2.4.5
-extends every address-observed caller site over the inlined region, so every
-cloned callee site `Overlap`s every caller site whose address the callee could
-possibly have reached; M1 separates them in every placement, and the source
-M3 inequality survives. Caller sites whose addresses the callee could not
-reach were never observable across the frame boundary.
+### 2.6.4 `#131927`
 
-**L6 (outlining is a refinement).** Extracted sites live in the new function's
-frame; a frame remains a fixed extent, so a dead frame's region is still
-disjoint from the caller's frame (their placements were disjoint while both
-were live, and placements never change). The target therefore has strictly
-more separation (M3), never less: a refinement.
+Deleting an empty opener and end pair is a shrink, allowed only for an
+unobserved site whose removed part has no accesses. Folds are exact facts of
+the older program, and as in 2.6.3 no surviving observation can contradict
+them.
 
-**L7 (no hidden state).** The only IR-level facts are the scopes and
-`distinct`; no pass creates, moves or maintains any fold bookkeeping.
+### 2.6.5 `#230810`
 
-## 2.7 Constraint on the machine's quantifier
+`ptrtoint` records the tokens that are live at the exposure. When the scope
+ends and a new lifetime opens at the same address, the integer still carries
+the dead token and admits nothing. `inttoptr(ptrtoint(%p))` works exactly while
+`%p`'s instance is live and not afterwards.
 
-The machine's behaviors are all observations under all valid placements. A
-compiler transformation is sound when the target's behaviors are a subset. The
-layout's particular choice is one behavior; folds are exact for all of them
-(`Overlap`) or arithmetic. This is why no witness is needed: a fold removes
-placements that no surviving observer can distinguish.
+### 2.6.6 The inlined self-assignment
+
+The caller's `this` and the inlined temporary are both live at the comparison,
+both are observed, and `Overlap` holds, so the identity rule separates them and
+the comparison folds to `false`. The inliner writes no constraint; the
+out-of-line copy of the comparison, if any, reads the same placement.
+
+### 2.6.7 Declared at the top, filled by two loops
+
+The scopes are the whole block, but neither site is observed and no read
+through one of the arrays can observe a write through the other, so the value
+rule permits sharing. The layout may therefore co-locate them, and the program
+behaves as if the objects were distinct, because there is no observation that
+could tell the difference.
