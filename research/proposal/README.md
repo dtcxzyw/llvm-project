@@ -64,11 +64,10 @@ Two principles follow, and they are the whole design:
    (`02` §2.6.3).
 9. **Reuse** is the layout: merge objects whose ranges cannot be simultaneously
    live, subject to M1/M2. Deterministic, recomputed from the final IR.
-10. **Shrinking** needs the no-access proof (for accesses) and the observation
-    condition of `02` §2.6.3 (an address-observed object either keeps its
-    ranges or materializes the separations surviving observations rely on);
-    folds are protected by their own constraints (need 7), but *unfolded*
-    observations are exactly what the second condition covers.
+10. **Shrinking** needs the no-access proof (for accesses) and is allowed only
+    for address-unobserved objects (`02` §2.6.3); folds are protected by their
+    own constraints (need 7), and *unfolded* observations are exactly what the
+    second condition protects.
 11. **No `frame-commit`, no group partition, no uncommitted state, no
     fold-relevance gate, no colouring policy pass.** The frontend declares
     scopes; folding passes declare commitments; the layout decides reuse.
@@ -98,7 +97,7 @@ Everything the previous model computed, ESC derives or writes locally:
 | "never merge groups" pass obligation + checkers | deleted (constraints are per pair) |
 | non-transitive-sharing puzzles, join-vs-fresh choices | deleted |
 | fold-created *tags* that other passes must preserve | one explicit instruction, never removed by construction |
-| residual "materialized but unused" waste | none beyond "the folded value died and its constraint stayed" — one slot, and reclaimable in future work (`08`) |
+| residual "materialized but unused" waste | none beyond "the folded value died and its constraint stayed" — one slot, accepted by decision (`08` §8.2) |
 
 ## 3. Requirements compliance
 
@@ -190,4 +189,4 @@ Verified first-hand in this checkout (`build/bin/{clang,opt,llc,lli}`):
 | `05-reuse-and-frame-layout.md` | `MayOverlap`, the layout, inlining, SROA/promotion, measured cost. |
 | `06-optimizations-and-frontends.md` | `05` section by section; AA/DSE/promotion/GVN/coroutines/sanitizers; frontends. |
 | `07-upgrade-and-validation.md` | Legacy mode, `frame-upgrade`, `llubi` extension, tests and measurements. |
-| `08-risks-and-open-problems.md` | Objections, open problems, comparison with the other candidate designs. |
+| `08-risks-and-open-problems.md` | Objections, the decisions taken on every audit question, scope boundaries, comparison with the other candidate designs. |

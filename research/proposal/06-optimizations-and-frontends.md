@@ -121,9 +121,8 @@ range-derived pointers.
 
 - `structured.alloca`: an object with opaque physical size; ranges and
   constraints work at the base; interior access stays `structured.gep`.
-- `parallel_alloca`: one anchor per activation is a range value over an implicit
-  object; per-lane identity as separate objects or `distinct` (open detail,
-  `08`).
+- `parallel_alloca`: lanes are objects (a lane whose address must be unique is
+  `distinct`); the anchor value is a range over the lane's object.
 - MLIR `alloca_scope`: an object per site + ranges at scope entries/exits.
 
 ### What frontends must emit

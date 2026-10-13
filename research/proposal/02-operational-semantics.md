@@ -37,27 +37,29 @@ forward may-dataflow over the CFG (including unwind edges); used by the verifier
 
 ### 2.2.2 `MayOverlap(o1, o2)`
 
-> `MayOverlap(o1,o2)` holds iff some execution reaches a point where both
-> objects have a live range at the same time (whole-object ranges, so byte
-> overlap is automatic; an object with no explicit range has the implicit
-> whole-function range and is live at every point).
+> `MayOverlap(o1,o2)` holds iff some point has both objects may-live.
 
-*Exact computation.* Take the product of the two per-object "live" automata
-over the **instruction-level** CFG (including unwind edges), with states
-`{}`, `{r1}`, `{r2}`, `{r1,r2}`; `MayOverlap` holds iff the `{r1,r2}` state is
-reachable. For two explicit sites there is an equivalent formulation: the state
-is reachable iff `opener(r2)` is reachable from `opener(r1)` without executing
-an `end` of `r1` (both are live immediately after the opener), or symmetrically;
-this must be evaluated instruction by instruction, because an `end` and an
-opener can sit in the same block in either order. Implicit ranges are "live
-everywhere" and simply participate as permanently set bits.
+*Definition (one analysis, used everywhere).* Run the instruction-level forward
+may-live bit dataflow of 2.2.1 (including unwind edges) with one bit per range
+site; an object with no explicit range has the implicit whole-function range and
+its bit is set at every point. Then
 
-*Approximation.* A cheap sound over-approximation is the block-granularity
-may-live bit dataflow (the same one V4 uses): a bit set at a block boundary
-means "may be live here", and a block where both bits may be set is a candidate.
-The layout, the inliner and the certificate **must agree on the approximation
-used** (2.6.6): a constraint may be skipped in favour of M1 only if the
-separation the layout will actually enforce is at least as strong.
+```
+MayOverlap(o1,o2)  iff  some point has a may-live site of o1 and of o2.
+```
+
+The dataflow is a may-analysis: a set bit means "some path reaches this point
+with the instance live". Two set bits at one point therefore mean "each object
+can be live here", which is a *conservative* reading of "simultaneously live"
+(two different paths may have set the two bits). That conservatism is deliberate
+and is the definition the model uses: M1 separates every pair whose bits meet,
+folds (F6) write a constraint for every pair whose bits meet, and the inliner
+skips a constraint only when the same relation says the pair is separated. One
+linear-time analysis, no per-pair products, no budgets.
+
+For the **same object** (V4/V4b) the verifier instead uses the exact per-object
+subset automaton over its sites (1–3 sites), because well-formedness must not
+reject a legal program. `Live(r)` (2.2.1) is the same dataflow's per-site bit.
 
 ### 2.2.3 Constraints
 
@@ -269,21 +271,23 @@ constraint changes. No state beyond the range edit.
 
 ### 2.6.3 Shrink a range
 
-Opening later / ending earlier is a weakening and needs **both**:
+Opening later / ending earlier is a weakening and is allowed only when **both**
+hold:
 
 1. the removed part contains no access to the object (no load/store/memintrinsic
    through its provenance on any path);
-2. the separation the removed overlap implied for surviving observations is
-   preserved: either the object is **address-unobserved** (no surviving
-   `icmp`/`ptrtoint`/`ptrtoaddr`, no address-capturing call, no escaping store,
-   no `frame.separate` operand), or the pass materializes `frame.separate` for
-   every surviving observation that connected the object with an object it may
-   have overlapped in the removed part.
+2. the object is **address-unobserved**: no surviving `icmp`/`ptrtoint`/
+   `ptrtoaddr` of a derived pointer, no address-capturing call (any call use is
+   conservative), no escaping store of the pointer, and no `frame.separate`
+   operand.
 
-Folds that consumed an overlap already wrote their own constraint (2.6.1), so
-they are never invalidated by a shrink; *unfolded* observations are exactly what
-condition 2 protects. The default is to decline when the object is observed;
-`-verify-frame-shrink` re-checks the condition in debug builds.
+Condition 2 is where the language's "live objects are distinct" guarantee
+lives: removing an overlap of an observed object would turn a forced-false
+observation into a placement-dependent one (Ralf's monotonicity rule). Folds are
+already protected by their own constraints (2.6.1), but *unfolded* observations
+are exactly what this condition protects. There is no "materialize instead"
+variant: ranges are the frontend's prescription, and an observed object keeps
+them. `-verify-frame-shrink` re-checks the condition in debug builds.
 
 ### 2.6.4 Split and merge objects
 
@@ -304,17 +308,19 @@ condition 2 protects. The default is to decline when the object is observed;
   loads observe, and violate V4b. The survivor keeps its `distinct` and
   constraints; the merged-away object's constraints are rewritten (or are
   vacuous if the survivor already satisfies them).
-- **Deleting an object** whose value is unused deletes its ranges and
-  constraints with it (a constraint whose folded value is still live prevents
-  the deletion).
+- **Deleting an object**: an object that is an operand of a `frame.separate` is
+  never unused (the constraint is a use), so it cannot be deleted; the
+  constraint and the object stay. A constraint-free object whose value is unused
+  is deleted with its ranges.
 
-### 2.6.5 Constraint monotonicity
+### 2.6.5 Constraints are permanent
 
-Constraints may be added (by folds, by the inliner, by frontends). A constraint
-may be removed only when the pass proves that no surviving use can observe the
-pair's relation (e.g., both objects are deleted, or the constraint is implied by
-`distinct`). In practice constraints are permanent; the residual cost is one
-unreclaimed slot per folded comparison whose value later dies (`08` §8.2).
+Constraints may be added (by folds, by the inliner, by frontends) and are never
+removed while their objects exist. They are operand uses, so they also keep
+their objects alive for deletion/split/merge purposes; deleting an object that
+is an operand of a constraint is impossible while the constraint exists. The
+bound is one constraint per folded comparison; no tracking, no cleanup, no
+reclamation rule.
 
 ### 2.6.6 Inlining
 
@@ -328,11 +334,9 @@ inlining both are in one frame, so:
 - for every comparison in the merged function that relates a cloned object's
   address to a caller object/value, and for every pair of address-observed
   cloned/caller objects (the conservative capture case), the inliner inserts
-  `frame.separate` in the entry block — **unless the separation is already
-  enforced by M1 under the same `MayOverlap` approximation the layout uses**
-  (2.2.2). Skipping a constraint because a *precise* relation finds no overlap
-  while the layout uses a *cheaper* relation would be unsound; the two must
-  share the approximation;
+  `frame.separate` in the entry block — **unless `MayOverlap` (2.2.2) already
+  separates the pair**, because that is exactly the relation the layout
+  enforces;
 - when the inliner materializes a range for a cloned object that had none, it
   must rewrite that object's accesses to the new range value (or leave the
   implicit whole-function range); otherwise defined accesses become poison/UB;
@@ -344,8 +348,8 @@ constraint the layout could co-locate the pair and a comparison could change
 from `false` to `true`. The constraint is pessimistic only for observed,
 disjoint-range pairs; `captures(address)` refines "observed". Cross-call reuse
 of unobserved objects is unaffected. The insertion cost is bounded by the
-number of compared/captured pairs at the call site (precision is an open
-problem, `08`).
+number of compared/captured pairs at the call site; `captures(address)` narrows the
+set.
 
 ### 2.6.7 Other transformations that change address facts
 

@@ -21,14 +21,13 @@ layout is a function of the final ranges and constraints.
 `MayOverlap(o1,o2)` = some execution has a live range of both simultaneously.
 Computed from range endpoints and the CFG:
 
-- **cheap, sound over-approximation**: block-granularity may-live set
-  intersection — one bit-vector dataflow over the CFG (`Live` in `02` §2.2.1);
+- the may-live bit dataflow of `02` §2.2.1 (one pass over the CFG): a point
+  where the object's bits meet is an overlap;
 - **exact**: per pair of range sites, 4-state product reachability:
   `opener(r2)` reachable from `opener(r1)` avoiding ends of `r1`, or
   symmetrically, `O(V+E)` per pair.
 
-The layout and the certificate may use either (over-approximation can only add
-constraints, i.e., reduce reuse). The two dossier cases:
+The model uses this conservative relation everywhere. The two dossier cases:
 
 - `#132085` (loop-carried co-liveness, overlapping declared ranges) is exactly
   `MayOverlap`; the old `LiveInterval` heuristic could miss it, the dataflow
@@ -59,9 +58,6 @@ Properties:
   by the V6 certificate.
 - **No shrinking, ever**: the layout never narrows a range; declared lifetime is
   respected. This is the change that kills `#132085` by construction.
-- **One approximation**: the layout, the inliner's "already separated" test
-  (`02` §2.6.6) and the V6 certificate use the same `MayOverlap` computation;
-  otherwise a constraint could be skipped that the layout does not enforce.
 - Same-object offset observations (`02` §2.2.3) impose nothing on the layout.
 
 ## 5.4 Inlining
@@ -87,13 +83,12 @@ Stack-size properties:
 - Cross-call reuse of unobserved objects is free; cross-call reuse of observed,
   disjoint-range objects is restricted by the constraints from step 2 — that is
   the price of preserving the source's forced inequalities.
-- The measured inliner baseline (`+0.02 %` stack when the inliner's alloca
-  merging was disabled, because markers took over) is preserved for unobserved
-  objects. For observed objects the conservative rule is **not free**: measured
-  on a minimal shape (four captured 1 KiB locals inlined once), the frame
-  doubles (1024 B → 2048 B). `captures(address)` precision and the number of
-  compared/captured pairs decide the real cost; it is an open measurement
-  (`08`).
+- Unobserved objects keep today's cross-call reuse (the `+0.02 %` baseline
+  measured when the inliner's alloca merging was disabled). Observed objects
+  pay a constraint per compared/captured pair: on a minimal shape (four
+  captured 1 KiB locals inlined once) that is a 2× frame (1024 B → 2048 B).
+  `captures(address)` precision bounds the set of pairs; the rule itself is
+  fixed (`02` §2.6.6) and needs no measurement to be sound.
 
 ## 5.5 Splits, merges, promotion
 
@@ -150,20 +145,19 @@ arbitrary pointer" fold, which is unsound as implemented; the fold itself is
 still present in this checkout, but the reported reproducer no longer manifests
 for unrelated loop-analysis reasons. An independent audit re-measured the
 first-use-off cost at +0.13 %/+0.39 % on different TU sets and +33 %/+50 %/+86 %
-on the pass's small patterns; the exact number must be re-measured with the
-real implementation and is recorded as an open item (`08`).
+on the pass's small patterns; the validation plan (`07` §7.7) re-runs this
+with the real implementation.
 
 ## 5.8 Constraint lifecycle
 
 - **Created** by: mutating folds (F2/F6), the inliner (2.6.6), frontends (rare
   guarantees).
-- **Never removed** in the default pipeline; constraints are small and
-  positional-irrelevant, so cleanup would be optional.
-- **Residual waste**: a constraint stays if the folded value later dies — at
-  most one unreclaimed slot per such fold. Reclaiming it needs a proof that no
-  surviving use observes the pair (an optional cleanup pass; `08` §8.2). This is
-  the price of having no committed partition to maintain; it is paid only for
-  folds that actually happened.
+- **Never removed**: constraints are permanent while their objects exist, and
+  an object with a constraint cannot be deleted (`02` §2.6.5).
+- **Cost**: one constraint per folded comparison; a constraint stays if the
+  folded value later dies (one slot). That is the price of having no commit
+  partition and no erased-constant bookkeeping; it is paid only for folds that
+  actually happened.
 
 ## 5.9 What replaces `StackColoring`
 

@@ -85,9 +85,9 @@ recomputes from the *final* IR:
    others) is disjoint; same-object offset observations impose nothing;
 3. M4: alignment; then reports the frame size.
 
-The certificate must recompute `MayOverlap` **with the same approximation the
-layout used**; using a weaker relation than the layout would not check the
-guarantee, and using a stronger one would reject legal layouts.
+The certificate recomputes `MayOverlap` **with the definition of `02` §2.2.2** —
+the same relation the layout used; a different relation would either fail to
+check the guarantee or reject a legal layout.
 
 ## 3.2 Verifier error vs dynamic UB
 
@@ -148,8 +148,8 @@ the pair's relation. In practice constraints are permanent; the instrumented
 ### 3.3.5 Inlining (2.6.6)
 
 The inliner inserts constraints for cross-frame comparisons and address-observed
-cloned/caller pairs, using **the same `MayOverlap` approximation as the layout**
-when it skips one; it rewrites accesses when it materializes a range for a
+cloned/caller pairs, skipping one only when `MayOverlap` (the layout's relation)
+already separates the pair; it rewrites accesses when it materializes a range for a
 cloned object; and it widens when it cannot insert an `end`. The check is local;
 the fallback (insert a constraint, keep the implicit range, widen) is always
 available. Violating it can change a forced-false cross-frame comparison into a
@@ -164,6 +164,35 @@ addresses exist must show that no surviving use can see the difference, checked
 in the current IR at the moment of the rewrite. If the check fails, the pass
 declines or uses a fallback. This is the same kind of precondition as
 `isAllocaPromotable` / `PointerMayBeCaptured` / `captures(address)`.
+
+### 3.3.7 Pointer motion, substitution, and access handles
+
+Ranges restrict *accesses*, never *address computation*:
+
+- **`getelementptr` of an object value** is pure address arithmetic and may be
+  hoisted, sunk, CSE'd, duplicated and DCE'd freely across openers, ends and
+  calls. It carries the object's address-only provenance.
+- **`getelementptr` of a range value** carries the range token. It cannot move
+  above its operand (SSA); it may move within the live range and past the
+  range's `end` (the address stays defined, but an access through it is then
+  poison/UB). It must not be CSE'd with the result of a *different* range value
+  (different instances = different tokens, like two `malloc`s); CSE within one
+  range value is ordinary.
+- **Accesses**: a load may be hoisted above an opener or an `end` (poison in the
+  dead region); a store may not leave a live range (UB). `frame.range` is a
+  write of the object's bytes and `frame.end` a terminator/clobber, exactly as
+  `06` §6.3 states for MemorySSA.
+- **Substitution**: replacing a range-derived pointer that feeds an access with
+  an object-derived pointer is never allowed (defined accesses would become
+  poison/UB). The reverse substitution is a refinement but no pass needs it.
+- **Materializing a range** for an object that had none (inliner, upgrade) must
+  rewrite that object's accesses to the new range value; if that cannot be done,
+  keep the implicit range (`02` §2.6.6, `07` §7.2).
+
+This is the answer to the `#230810` objection that "moving a GEP across lifetime
+markers violates SSA": address computation lives on the object value and is
+fully movable; only access validity needs a live range value, so no address has
+to be re-derived when a range opens or closes.
 
 ## 3.4 Producibility
 
@@ -189,7 +218,7 @@ decision and the checker validates it.
 | `-verify-frame-layout` | recomputes M1/M2/M4 for the emitted layout with the layout's own `MayOverlap` (V6) |
 | `-verify-frame-folds` | instruments the fold helper: records `(o1,o2)` before each fold and checks at the end that each pair is covered by a constraint, `distinct`, a permanent cross-class fact, or same-object offsets. A post-hoc scan of constants is impossible (their operands are gone) |
 | `-verify-frame-shrink` | instruments range shrinking: snapshots surviving address observations before the edit and checks condition 2 of 2.6.3 after it |
-| `-verify-frame-inline` | instruments the inliner: records cloned-object/caller pairs and checks each against M1 (layout approximation) or an inserted constraint |
+| `-verify-frame-inline` | instruments the inliner: records cloned-object/caller pairs and checks each against M1 (`MayOverlap`) or an inserted constraint |
 
 ## 3.6 Complexity
 

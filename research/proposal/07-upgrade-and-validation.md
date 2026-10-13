@@ -43,7 +43,7 @@ marker-free behavior).
    `ptrtoint`/`ptrtoaddr` of a derived pointer, an escaping store of the
    pointer, or an address-capturing call) as `distinct`. This preserves the old
    behavior exactly where it mattered; the cost is lost reuse for observed
-   objects in old modules (a measured item), never correctness.
+   objects in old modules, never correctness; the validation corpus quantifies it.
 6. **Zero-size allocas** keep no ranges and no `distinct` ("may not be unique").
 7. Drop the `llvm.lifetime` calls; `poison` operands disappear. Textual/textual
    IR goes through the `frame-upgrade` pipeline pass; bitcode goes through the
