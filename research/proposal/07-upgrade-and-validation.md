@@ -105,6 +105,30 @@ a refresh); stale loads/stores; coroutine suspend; EH unwind; `longjmp`; a
 mutant pass that violates the fold discipline (fold without constraint) must be
 caught.
 
+### 7.5.1 The executable prototype already run for this proposal
+
+The machine of `02` was transcribed into a small executable prototype
+(`work/review/esc.py`, output `work/review/esc-run.txt`) that enumerates **all**
+co-location partitions of the frame objects, filters them by M1 (`MayOverlap`)
+and M2 (constraints/`distinct`), executes the catalogue programs under every
+admissible placement, and checks that no execution observes two values for one
+pair and that folded constants agree. Results (all as specified):
+
+| program | ESC | today's model (mutant) |
+| --- | --- | --- |
+| `#45725` disjoint ranges | no fold; both layouts consistent | lifetime-blind fold: the merged layout observes `{false, true}` — the miscompile, reproduced |
+| 7zip self-assignment (overlapping ranges) | fold + constraint; exactly one admissible layout; consistent | fold + merge observes `{false, true}` |
+| `#132085` (overlapping ranges + store) | one admissible layout; the store cannot clobber; consistent | merge + fold lets the store clobber a live object |
+| `#169361` (fold, then dead overlap deleted) | the fold inserts the constraint; deleting the block keeps separation; consistent | the constant is unprotected once the overlap is deleted |
+| `#230810` (exposure across a refresh) | access through the stale exposure is UB | (same by construction) |
+| loop-local stale token | UB | (same) |
+| rust#107975 disjoint scopes | both layouts consistent (`icmp` and integer views agree) | — |
+
+The prototype's "today" mutant is exactly the current pipeline's behaviour
+(`foldAllocaCmp`/`haveNonOverlappingStorage` plus stack coloring without M1);
+the ESC runs show every catalogue case consistent under every admissible
+placement, and the fold discipline holding.
+
 ## 7.6 Compiler tests
 
 - `llvm/test/Verifier/frame-*.ll`: one positive and one negative per V1–V5.

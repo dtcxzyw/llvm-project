@@ -120,32 +120,25 @@ after it. A range spanning a suspend keeps its value, provenance and address
 (`Π` is fixed per activation). This replaces the "presence of `lifetime.end`"
 heuristic (`#88806`) with a syntactic query on the range structure.
 
-## 5.7 Measured cost
+## 5.7 Measured cost and first-hand experiments
 
-First-hand in this checkout (`build/bin/{clang,llc,lli}`):
+Run in this checkout (`build/bin/{clang,llc,lli,opt}`; raw logs in
+`work/review/ir-experiments.md`):
 
 | Example | Today | ESC |
 | --- | --- | --- |
-| `05` §5.1.1 `foo` (`z`,`x`,`y`, 4 KiB each) | **8200 B** with default *and* with `-stackcoloring-lifetime-start-on-first-use=0`; one slot merged, one separate | 8192 B (two extents): `z`/`x` disjoint, `x`/`y` declared overlapping |
-| inlined C++ self-assignment | comparison eliminated; ranges overlap | preserved: mutating fold + constraint; layout separates |
-| `#132085` `lli` | exit 1 with first-use on, 0 with it off | 0, forced by M1 |
-| `#45725` under `instsimplify` | `f(true); f(false)` | no fold (F7): consistent |
-
-An independent measurement during the proposal phase: disabling the first-use
-shrink on 21 large C++ TUs of `llvm/lib/Support` + `llvm/lib/IR` costs
-**+0.71 %** total frame bytes (90 504 → 91 144), most files unchanged, with the
-pass's own small block-scope patterns losing 33–86 % (0 % for the nested-scope
-variant).
-That is an upper bound for scope-based producers: ESC additionally recovers
-reuse from precise frontend ranges, and frontends that know tighter scopes
-(Julia's GC liveness, C++ temporaries) can declare them.
+| `05` §5.1.1 `foo` (`z`,`x`,`y`, 4 KiB each) | **8200 B** with default *and* with `-stackcoloring-lifetime-start-on-first-use=0`; `-no-stack-coloring` gives 12288; coloring merges `z` with the declaration-disjoint `x`, `y` separate | 8192 B (two extents): `z`/`x` disjoint, `x`/`y` declared overlapping |
+| inlined C++ self-assignment | the fold happens in the **inliner** (`CloneAndPruneFunctionInto` → `simplifyInstruction` → `haveNonOverlappingStorage`), with the two ranges fully overlapping and both objects captured | preserved: `MayOverlap` is true, so F6 folds and inserts the constraint; the layout separates the pair; frame unchanged |
+| `#132085` (both reproducers) | exit 1 / clobbered with first-use on; exit 0 / intact with it off (frame 872 B → 1872 B) | 0 / intact, forced by M1 |
+| `#45725` under `instsimplify` / `early-cse` | both fold, producing `f(true); f(false)` | no fold (F7): consistent under every admissible placement |
+| SROA on address-observed allocas | already keeps the whole alloca (no field splitting) once an `icmp`/`ptrtoint` observes it; pure load/store allocas are promoted | same rule, stated as the design (`02` §2.6.4) |
+| loop-local with taken address | alloca in the entry block, markers per iteration in the loop body | object + one range per iteration, exactly that shape |
+| first-use-off frame bytes | 12 large TUs: 241 536 → 242 160 = **+0.258 %**, 9/12 files unchanged (a 21-TU run once measured +0.71 %; same order) | the model does not shrink declared ranges; frontends declare tighter scopes where they can (Julia, C++ temporaries) |
 
 The only deliberate optimization loss is the `#34450` "unescaped alloca vs
-arbitrary pointer" fold, which is unsound as implemented; the fold itself is
-still present in this checkout, but the reported reproducer no longer manifests
-for unrelated loop-analysis reasons. An independent audit re-measured the
-first-use-off cost at +0.13 %/+0.39 % on different TU sets and +33 %/+50 %/+86 %
-on the pass's small patterns; the validation plan (`07` §7.7) re-runs this
+arbitrary pointer" fold, which is unsound as implemented and dropped by F9; the
+reported reproducer no longer manifests in this checkout for unrelated
+loop-analysis reasons. The validation plan (`07` §7.7) re-runs all of the above
 with the real implementation.
 
 ## 5.8 Constraint lifecycle

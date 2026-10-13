@@ -160,7 +160,45 @@ by a constraint the placement must respect.
 | **E `#16467`** | No marker matching; operands are direct. |
 | **F `#3733`, `#10493`, `#47253`** | Reuse is the layout over ranges; no inliner alloca-merging hack. |
 
-## 4.6 What replaces the current fold implementations
+## 4.6 Implementation of the fold discipline (code-level)
+
+The discipline of 2.6.1 has a concrete architecture, derived from a full audit
+of the pointer-comparison fold sites in this checkout (~55 sites / ~70 call
+sites; the complete table is `work/review/fold-sites.md`):
+
+- **One funnel for the simplifier family.** All pointer-pair constants produced
+  by `simplifyInstruction`/`simplifyICmpInst` flow through
+  `InstructionSimplify.cpp`'s `computePointerICmp` (one caller,
+  `simplifyICmpInst`) and through `isKnownNonEqual` /
+  `isNonEqualPointersWithRecursiveGEP` (`ValueTracking.cpp`). The query gains an
+  optional **constraint emitter** (an `IRBuilder` + `MayOverlap` oracle):
+  - *read-only consumers* (plain analyses, `SimplifyQuery` without the emitter)
+    decline every fold that would need a commitment (the lifetime-blind
+    alloca-alloca case, same-object offsets);
+  - *mutating consumers* (InstCombine, and the **inliner**, which is where the
+    measured C++ self-assignment fold actually happens:
+    `CloneAndPruneFunctionInto` → `simplifyInstruction` →
+    `haveNonOverlappingStorage`) pass the emitter, which inserts
+    `frame.separate` for the F2/F6 fold.
+- **Sites that bypass the funnel** and must be converted explicitly:
+  `InstCombineCompares.cpp`'s `foldAllocaCmp` (its guess half is deleted),
+  `foldGEPICmp` / `transformToIndexedCompare` (same-object offsets insert an
+  offset observation), and `InstructionCombining.cpp`'s `visitAllocSite` (it
+  currently sets equality icmps as a side effect of deleting an alloca; the
+  alloca case is dropped, the `malloc`/`noalias` cases follow the shared model).
+- **ScalarEvolution paths** (`IndVarSimplify`, `SimplifyIndVar`) are separate
+  consumers; they get the same two-mode treatment (analysis: decline;
+  transformations: commit).
+- **Cross-class folds** (`isAllocDisjoint`/`isAllocLikeFn`) are kept only for
+  the permanent classes (F5) and follow the shared model for heap;
+  `byval`/`dereferenceable` argument folds are dropped (F5b).
+- **Integer re-fusion** (A6) is legal and consistent, because both sides read
+  the same constraints and placement; a re-fusing pass must go through the same
+  emitter when it concludes a constant.
+
+This makes the discipline structural (the emitter is the only place that can
+return a constant for a stack-object pair) instead of a per-pass memory
+obligation; the instrumented `-verify-frame-folds` (`03` §3.5) checks it.
 
 - `haveNonOverlappingStorage`: the lifetime-blind alloca-alloca case is replaced
   by F3/F6 (constraint or `MayOverlap` + constraint); the cross-class cases by
@@ -170,5 +208,3 @@ by a constraint the placement must respect.
 - `computePointerICmp` offset/size logic: kept as the side conditions.
 - `isAllocDisjoint`/`isAllocLikeFn`: kept for the shared-model cross-class
   facts; `#54002` stays a heap-side consistency issue.
-- Integer re-fusion (A6): legal and consistent, because both sides read the
-  same constraints and placement.
