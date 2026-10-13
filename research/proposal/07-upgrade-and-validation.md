@@ -129,6 +129,27 @@ The prototype's "today" mutant is exactly the current pipeline's behaviour
 the ESC runs show every catalogue case consistent under every admissible
 placement, and the fold discipline holding.
 
+A second prototype (`work/review/esc_rules.py`, output
+`work/review/esc-rules-run.txt`) validates the three rules the audits forced
+into the model, each with an explicit mutant counterexample showing the rule is
+*necessary*:
+
+| rule | mutant behaviour | ESC |
+| --- | --- | --- |
+| shrink an observed object's range (`02` §2.6.3) | behaviours grow `{false}` → `{false, true}` | shrink forbidden; stays `{false}` |
+| merge two overlapping objects (`02` §2.6.4) | a load flips `0` → `1` | merge forbidden by `¬MayOverlap`; stays `0` |
+| inlining a cross-frame comparison without a constraint (`02` §2.6.6) | `{false}` → `{false, true}` | constraint inserted; stays `{false}` |
+
+The fold-site inventory used by `04` §4.6 was spot-checked against the
+checkout: `haveNonOverlappingStorage` (`InstructionSimplify.cpp:2692`, call
+:2813), `computePointerICmp` (:2770, :4173), `foldAllocaCmp`
+(`InstCombineCompares.cpp:857`), `foldGEPICmp`/`transformToIndexedCompare`
+(:652/:608), `isNonEqualPointersWithRecursiveGEP`
+(`ValueTracking.cpp:4204`, call :4384), `visitAllocSite`
+(`InstructionCombining.cpp:3860`, equality rewrite :3948), and the inliner's
+`simplifyInstruction` pruning path (`CloneFunction.cpp:880`,
+`CloneAndPruneFunctionInto` :990).
+
 ## 7.6 Compiler tests
 
 - `llvm/test/Verifier/frame-*.ll`: one positive and one negative per V1–V5.
