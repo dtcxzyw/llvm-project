@@ -100,7 +100,68 @@ each check being an O(1) bitset test. The sets are computed once per function
 (the `Live`/state bitsets of `01` §1.4) and invalidated when the CFG or any
 scope changes; no cache lives across passes.
 
-### 3.1.1 What is deliberately not a verifier rule
+### 3.1.1 The general verification algorithm
+
+No structural assumption: arbitrary CFG, loops, conditional openers, any number
+of ends per site, crossing regions. `n` = sites, `I` = instructions.
+
+**Pass 1 — linear scan, O(I).** Collect sites, their ends, and renewals; all
+shape/containment checks are local (resolve the operand chain, compare constant
+offsets/sizes). Group the `LiveAt` queries: `queries[s]` = the renewal
+positions whose ancestor chain contains `s`.
+
+**Pass 2 — one 3-state traversal per site, O(V+E) each.**
+
+```
+for s in sites:
+  worklist = [(entry, 0)];  seen[block][state] = false
+  while worklist not empty:
+    (B, st) = pop
+    if seen[B][st]: continue
+    seen[B][st] = true
+    cur = st
+    for i in B:                       # instructions in order
+        record(i, s, cur)             # state of s while i executes
+        if i = opener(s):
+            if cur == 1: report REENTRY(s)   # V3
+            cur = 1
+        elif i in ends[s]:
+            if cur == 1: cur = 2
+    for B' in successors(B): push (B', cur)
+
+  for (R, p) in queries[s]:           # V4
+      let S = { recorded states of s at p }
+      if S is empty: continue         # unreachable instruction, no execution
+      if S != {1}: report NOT_LIVE(s, R)
+```
+
+Why it is exact: each site has one opener; no re-entry makes every instance a
+single interval; the `(block, state)` traversal visits each pair once and
+records the state of `s` at every instruction on every path, so `S = {1}` is
+exactly "every execution of `p` has `s` live" (states 0 or 2 in `S` are the
+witnesses that some path reaches `p` without `s` open).
+
+**Pass 3 — interference tests (on demand: the V7 certificate and the
+layout).** For two sites `a`,`b`:
+
+```
+Overlap(a,b) ⇔ opener(b) ∈ { i | record(i, a, 1) }
+               ∨ opener(a) ∈ { i | record(i, b, 1) }
+```
+
+i.e. take the two traversals' state-1 marks and test one membership (O(1) with
+a bitset of instruction ids). The certificate runs the test for every pair
+whose assigned extents share bytes.
+
+**Complexity.** O(I + n·(V+E) + Q) time with O(V) memory per traversal
+(traversals are sequential and their marks are discarded after the queries),
+where `Q` is the number of renewal queries; the certificate adds O(m) tests for
+`m` sharing pairs. A batched implementation keeps a 3n-bit vector per block and
+runs the same information as a worklist dataflow: O((V+E)·n/64) word
+operations. There is no per-pair product, no fixpoint over pairs, no use
+walking, and no structural precondition.
+
+### 3.1.2 What is deliberately not a verifier rule
 
 - Liveness of every access (would need alias analysis): dead-token accesses are
   **dynamic** poison/UB, exactly as marker semantics is today.
