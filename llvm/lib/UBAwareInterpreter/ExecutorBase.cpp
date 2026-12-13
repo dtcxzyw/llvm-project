@@ -13,14 +13,15 @@
 #include "llvm/UBAwareInterpreter/ExecutorBase.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/IR/Instructions.h"
 
 #include <cstring>
 
 namespace llvm::ubi {
-Frame::Frame(Function &F, CallBase *CallSite, Frame *LastFrame,
+Frame::Frame(Function &F, FrameID ID, CallBase *CallSite, Frame *LastFrame,
              ArrayRef<AnyValue> Args, AnyValue &RetVal,
              const TargetLibraryInfoImpl &TLIImpl)
-    : Func(F), LastFrame(LastFrame), CallSite(CallSite), Args(Args),
+    : Func(F), ID(ID), LastFrame(LastFrame), CallSite(CallSite), Args(Args),
       RetVal(RetVal), TLI(TLIImpl, &F) {
   assert((Args.size() == F.arg_size() ||
           (F.isVarArg() && Args.size() >= F.arg_size())) &&
@@ -29,6 +30,43 @@ Frame::Frame(Function &F, CallBase *CallSite, Frame *LastFrame,
   PC = BB->begin();
   for (Argument &Arg : F.args())
     ValueMap[&Arg] = Args[Arg.getArgNo()];
+}
+
+FrameID ExecutorBase::getCurrentFrameID() const {
+  assert(CurrentFrame && "No current frame.");
+  return CurrentFrame->ID;
+}
+
+bool ExecutorBase::isFrameLive(FrameID ID) const {
+  for (Frame *F = CurrentFrame; F; F = F->LastFrame)
+    if (F->ID == ID)
+      return true;
+  return false;
+}
+
+void ExecutorBase::resumeAfterCall(FrameID Target, CallBase &Call,
+                                   Function &Callee, AnyValue RetVal) {
+  assert(!hasProgramExited() && "Cannot resume after the program has exited.");
+  assert(!PendingResumeRequest && "Another resume request is already pending.");
+
+  Frame *TargetFrame = CurrentFrame;
+  while (TargetFrame && TargetFrame->ID != Target)
+    TargetFrame = TargetFrame->LastFrame;
+  assert(TargetFrame && "Target frame is not live.");
+  assert(Call.getFunction() == &TargetFrame->Func &&
+         "Call does not belong to the target frame.");
+  assert(!isa<CallBrInst>(&Call) && "Cannot resume a callbr instruction.");
+  assert(!Call.doesNotReturn() && !Callee.doesNotReturn() &&
+         "Cannot resume a noreturn call.");
+  assert((!Call.getCalledFunction() || Call.getCalledFunction() == &Callee) &&
+         "Callee does not match the call.");
+  assert(Call.getFunctionType() == Callee.getFunctionType() &&
+         "Callee signature does not match the call.");
+  assert(RetVal.isCompatibleWith(Call.getType()) &&
+         "Return value is incompatible with the call.");
+
+  PendingResumeRequest =
+      PendingResume{Target, &Call, &Callee, std::move(RetVal)};
 }
 
 DiagnosticReporter ExecutorBase::reportImmediateUB() {

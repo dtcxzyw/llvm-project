@@ -24,6 +24,8 @@ Context::Context(Module &M, const AsmParserContext *ParserContext)
 
 Context::~Context() = default;
 
+FrameID Context::allocateFrameID() { return NextFrameID++; }
+
 bool Context::initGlobalValues() {
   // Register all function and block targets that may be used by indirect calls
   // and branches.

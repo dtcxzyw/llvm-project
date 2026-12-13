@@ -13,6 +13,7 @@
 #ifndef LLVM_LIB_UBAWAREINTERPRETER_LIBRARY_H
 #define LLVM_LIB_UBAWAREINTERPRETER_LIBRARY_H
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/UBAwareInterpreter/Context.h"
 #include "llvm/UBAwareInterpreter/ExecutorBase.h"
 #include "llvm/UBAwareInterpreter/Value.h"
@@ -22,11 +23,25 @@
 namespace llvm::ubi {
 
 class Library {
+  struct JmpBufEntry {
+    FrameID Frame;
+    CallBase *Call;
+    Function *Callee;
+  };
+
   Context &Ctx;
   EventHandler &Handler;
   const DataLayout &DL;
   ExecutorBase &Executor;
+  DenseMap<uint64_t, JmpBufEntry> JmpBufs;
+  // Used for tag generation when non-determinism is disabled or the random
+  // generator yields zero.
+  uint64_t NextFallbackTag = 0;
 
+  AnyValue executeSetjmp(CallBase &CB, Function &Callee,
+                         ArrayRef<AnyValue> Args);
+  AnyValue executeLongjmp(CallBase &CB, Function &Callee,
+                          ArrayRef<AnyValue> Args);
   AnyValue executeMalloc(StringRef Name, Type *Type, ArrayRef<AnyValue> Args,
                          MemAllocKind AllocKind);
   AnyValue executeCalloc(StringRef Name, Type *Type, ArrayRef<AnyValue> Args,
@@ -43,6 +58,11 @@ class Library {
 public:
   Library(Context &Ctx, EventHandler &Handler, const DataLayout &DL,
           ExecutorBase &Executor);
+
+  /// Handle the non-signal setjmp/longjmp libcalls. Returns std::nullopt if
+  /// \p Callee is not one of setjmp, _setjmp, longjmp, or _longjmp.
+  std::optional<AnyValue> executeSetjmpLongjmp(CallBase &CB, Function &Callee,
+                                               ArrayRef<AnyValue> Args);
 
   /// Simulates a libcall. Returns std::nullopt if an unsupported LibFunc is
   /// passed. Note that the caller is responsible for ensuring the types and

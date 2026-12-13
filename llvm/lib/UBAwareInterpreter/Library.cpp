@@ -332,6 +332,118 @@ AnyValue Library::executeTerminate() {
   return AnyValue();
 }
 
+AnyValue Library::executeSetjmp(CallBase &CB, Function &Callee,
+                                ArrayRef<AnyValue> Args) {
+  Type *RetTy = Callee.getReturnType();
+  Type *EnvTy = Args.size() == 1 ? CB.getArgOperand(0)->getType() : nullptr;
+  if (!RetTy->isIntegerTy() || !EnvTy || !EnvTy->isPointerTy()) {
+    Executor.reportImmediateUB() << "Invalid declaration of setjmp.";
+    return AnyValue();
+  }
+
+  const unsigned AS = EnvTy->getPointerAddressSpace();
+  const unsigned PtrBits = DL.getPointerSizeInBits(AS);
+  Type *TagTy = IntegerType::get(Ctx.getContext(), PtrBits);
+
+  // The jmp_buf layout is interpreter-defined. We only require enough storage
+  // for one pointer-sized tag; downstream embedders can override this libcall
+  // and use ExecutorBase::resumeAfterCall directly for their own layout.
+  APInt TagInt;
+  uint64_t TagKey = 0;
+  do {
+    uint64_t Tag = Ctx.getRandomUInt64();
+    if (Tag == 0)
+      Tag = ++NextFallbackTag;
+    TagInt = APInt(PtrBits, Tag);
+    TagKey = TagInt.zextOrTrunc(64).getZExtValue();
+  } while (TagKey == 0 || JmpBufs.contains(TagKey));
+
+  // The tag is an opaque byte sequence, so do not impose a target-specific
+  // alignment requirement on the jmp_buf.
+  Executor.store(Args[0], Align(1), AnyValue(TagInt), TagTy);
+  if (Executor.hasProgramExited())
+    return AnyValue();
+
+  JmpBufs[TagKey] = {Executor.getCurrentFrameID(), &CB, &Callee};
+
+  // The first return of setjmp is zero.
+  return AnyValue(APInt(RetTy->getIntegerBitWidth(), 0));
+}
+
+AnyValue Library::executeLongjmp(CallBase &CB, Function &Callee,
+                                 ArrayRef<AnyValue> Args) {
+  Type *EnvTy = Args.size() == 2 ? CB.getArgOperand(0)->getType() : nullptr;
+  Type *ValTy = Args.size() == 2 ? CB.getArgOperand(1)->getType() : nullptr;
+  if (!Callee.getReturnType()->isVoidTy() || !EnvTy || !ValTy ||
+      !EnvTy->isPointerTy() || !ValTy->isIntegerTy()) {
+    Executor.reportImmediateUB() << "Invalid declaration of longjmp.";
+    return AnyValue();
+  }
+  if (Args[0].isPoison() || Args[1].isPoison()) {
+    Executor.reportImmediateUB() << "Poison argument passed to longjmp.";
+    return AnyValue();
+  }
+
+  const unsigned AS = EnvTy->getPointerAddressSpace();
+  const unsigned PtrBits = DL.getPointerSizeInBits(AS);
+  Type *TagTy = IntegerType::get(Ctx.getContext(), PtrBits);
+  AnyValue TagVal = Executor.load(Args[0], Align(1), TagTy, /*NoUndef=*/true);
+  if (Executor.hasProgramExited())
+    return AnyValue();
+
+  if (TagVal.isPoison()) {
+    Executor.reportImmediateUB()
+        << "longjmp called with an uninitialized jmp_buf.";
+    return AnyValue();
+  }
+
+  uint64_t TagKey = TagVal.asInteger().zextOrTrunc(64).getZExtValue();
+  auto It = JmpBufs.find(TagKey);
+  if (It == JmpBufs.end()) {
+    Executor.reportImmediateUB()
+        << "longjmp called with an invalid or stale jmp_buf.";
+    return AnyValue();
+  }
+
+  const JmpBufEntry &Entry = It->second;
+  Type *RetTy = Entry.Call->getType();
+  if (!RetTy->isIntegerTy()) {
+    Executor.reportImmediateUB()
+        << "longjmp target does not return an integer.";
+    return AnyValue();
+  }
+
+  // The target frame may have returned after setjmp. This is guest-visible
+  // undefined behavior, not an API misuse, so diagnose it before calling
+  // resumeAfterCall().
+  if (!Executor.isFrameLive(Entry.Frame)) {
+    Executor.reportImmediateUB()
+        << "longjmp cannot resume the saved context: target frame is not live";
+    return AnyValue();
+  }
+
+  // longjmp(env, 0) resumes setjmp with 1.
+  APInt RetVal = Args[1].asInteger();
+  if (RetVal.isZero())
+    RetVal = APInt(RetVal.getBitWidth(), 1);
+  RetVal = RetVal.zextOrTrunc(RetTy->getIntegerBitWidth());
+
+  Executor.resumeAfterCall(Entry.Frame, *Entry.Call, *Entry.Callee,
+                           AnyValue(std::move(RetVal)));
+  return AnyValue();
+}
+
+std::optional<AnyValue> Library::executeSetjmpLongjmp(CallBase &CB,
+                                                      Function &Callee,
+                                                      ArrayRef<AnyValue> Args) {
+  StringRef Name = Callee.getName();
+  if (Name == "setjmp" || Name == "_setjmp")
+    return executeSetjmp(CB, Callee, Args);
+  if (Name == "longjmp" || Name == "_longjmp")
+    return executeLongjmp(CB, Callee, Args);
+  return std::nullopt;
+}
+
 std::optional<AnyValue> Library::executeLibcall(LibFunc LF, StringRef Name,
                                                 FunctionType *FuncType,
                                                 ArrayRef<AnyValue> Args) {

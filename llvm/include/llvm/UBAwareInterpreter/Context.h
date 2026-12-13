@@ -23,6 +23,10 @@
 
 namespace llvm::ubi {
 
+/// Stable identifier of a call frame within a Context.
+/// IDs are unique and are never reused.
+using FrameID = uint64_t;
+
 enum class MemInitKind {
   Zeroed,
   Uninitialized,
@@ -179,6 +183,11 @@ public:
   virtual bool onFunctionExit(Function &F, const AnyValue &RetVal) {
     return true;
   }
+  /// Called for every guest frame discarded by
+  /// ExecutorBase::resumeAfterCall(), top-down, before its stack objects are
+  /// freed. The frame did not return normally, so its return value is not
+  /// meaningful. The target frame is not unwound.
+  virtual void onFunctionUnwind(Function &F, ExecutorBase &Exec) {}
   virtual void onProgramExit(const ProgramExitInfo &ExitInfo) {}
   virtual bool onPrint(StringRef Msg) {
     outs() << Msg;
@@ -254,6 +263,10 @@ class Context {
   /// Always returns a random APInt value. It is not controlled by
   /// Deterministic.
   APInt generateRandomAPInt(uint32_t BitWidth);
+
+  // Frame IDs are unique within a Context and are never reused. The first ID
+  // is 1 so that 0 can be used as an invalid value.
+  uint64_t NextFrameID = 1;
 
   // Memory
   uint64_t UsedMem = 0;
@@ -474,6 +487,10 @@ public:
 
   LLVM_ABI Function *getTargetFunction(const Pointer &Ptr);
   LLVM_ABI BasicBlock *getTargetBlock(const Pointer &Ptr);
+
+  /// Allocate a stable frame identifier. IDs are unique within this Context
+  /// and are never reused.
+  LLVM_ABI FrameID allocateFrameID();
 
   /// Initialize global variables and function/block objects. This function
   /// should be called before executing any function. Returns false if the

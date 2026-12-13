@@ -1115,8 +1115,9 @@ public:
                ArrayRef<AnyValue> Args, AnyValue &RetVal)
       : ExecutorBase(C, H), DL(Ctx.getDataLayout()),
         Lib(Ctx, Handler, DL, static_cast<ExecutorBase &>(*this)) {
-    CallStack.emplace_back(F, /*CallSite=*/nullptr, /*LastFrame=*/nullptr, Args,
-                           RetVal, Ctx.getTLIImpl());
+    CallStack.emplace_back(F, Ctx.allocateFrameID(), /*CallSite=*/nullptr,
+                           /*LastFrame=*/nullptr, Args, RetVal,
+                           Ctx.getTLIImpl());
   }
 
   void visitReturnInst(ReturnInst &RI) {
@@ -2511,11 +2512,22 @@ public:
     // nobuiltin.
     std::optional<AnyValue> ExternalResult =
         Handler.onExternalCall(*ResolvedCallee, CB, CalleeArgs, *this);
-    if (hasProgramExited())
+    if (hasProgramExited() || hasPendingResume())
       return AnyValue();
 
     if (ExternalResult)
       return std::move(*ExternalResult);
+
+    // Handle setjmp/longjmp before falling back to TargetLibraryInfo. They are
+    // deliberately not modeled as LibFuncs because their implementation is
+    // interpreter-specific.
+    if (!CB.isNoBuiltin()) {
+      if (std::optional<AnyValue> JmpResult =
+              Lib.executeSetjmpLongjmp(CB, *ResolvedCallee, CalleeArgs))
+        return std::move(*JmpResult);
+      if (hasProgramExited() || hasPendingResume())
+        return AnyValue();
+    }
 
     // Fall back to the built-in library.
     LibFunc LF = CurrentFrame->TLI.getLibFunc(*ResolvedCallee);
@@ -2832,6 +2844,8 @@ public:
       return;
     } else if (Callee->isDeclaration()) {
       CurrentFrame->CalleeRetVal = callExternalFunction(CB, Callee, CalleeArgs);
+      if (hasProgramExited() || hasPendingResume())
+        return;
       returnFromCallee();
       return;
     } else {
@@ -2844,8 +2858,8 @@ public:
       // Suspend the current frame and push the callee frame onto the stack.
       AnyValue &RetVal = CurrentFrame->CalleeRetVal;
       CurrentFrame->State = FrameState::Pending;
-      CallStack.emplace_back(*Callee, &CB, CurrentFrame, Args, RetVal,
-                             Ctx.getTLIImpl());
+      CallStack.emplace_back(*Callee, Ctx.allocateFrameID(), &CB, CurrentFrame,
+                             Args, RetVal, Ctx.getTLIImpl());
     }
   }
 
@@ -3445,6 +3459,54 @@ public:
     setResult(FI, std::move(Val));
   }
 
+  /// Process a pending resume request. Frames above the target are unwound,
+  /// and the target is prepared to replay the return of the saved call.
+  void processPendingResume() {
+    assert(PendingResumeRequest && "Expected a pending resume request.");
+    PendingResume &Pending = *PendingResumeRequest;
+
+    Frame *Target = nullptr;
+    for (Frame &F : CallStack) {
+      if (F.ID == Pending.Target) {
+        Target = &F;
+        break;
+      }
+    }
+    assert(Target && "Target frame is no longer live.");
+
+    // Destroy frames above the target, top-down. The target frame did not
+    // return, so it is not unwound.
+    while (&CallStack.back() != Target) {
+      Frame &F = CallStack.back();
+      if (F.HasInaccessibleStackObjects) {
+        setFrameStackInaccessible(F, false);
+        F.HasInaccessibleStackObjects = false;
+      }
+      CurrentFrame = &F;
+      Handler.onFunctionUnwind(F.Func, *this);
+      for (auto &Obj : F.Allocas)
+        Ctx.free(*Obj);
+      for (auto &Obj : F.CalleeByValArgs)
+        Ctx.free(*Obj);
+      F.CalleeArgs.clear();
+      F.CalleeByValArgs.clear();
+      CallStack.pop_back();
+    }
+
+    // Prepare the target so that the normal return path completes the saved
+    // call: returnFromCallee() writes ValueMap[Call], handles return
+    // attributes, frees the abandoned call's byval temporaries, restores
+    // tail-call accessibility, and advances PC (or jumps to an invoke's normal
+    // destination).
+    Target->BB = Pending.Call->getParent();
+    Target->PC = Pending.Call->getIterator();
+    Target->State = FrameState::Pending;
+    Target->CalleeRetVal = std::move(Pending.RetVal);
+    Target->ResolvedCallee = Pending.Callee;
+    CurrentFrame = Target;
+    PendingResumeRequest.reset();
+  }
+
   /// This function implements the main interpreter loop.
   /// It handles function calls in a non-recursive manner to avoid stack
   /// overflows.
@@ -3479,6 +3541,11 @@ public:
         if (hasProgramExited())
           break;
 
+        // A pending resume abandons the current external call. Leave the inner
+        // loop so that the stack can be unwound before Top is used again.
+        if (hasPendingResume())
+          break;
+
         // A function call or return has occurred.
         // We need to exit the inner loop and switch to a different frame.
         if (Top.State != FrameState::Running)
@@ -3492,6 +3559,11 @@ public:
 
       if (hasProgramExited())
         break;
+
+      if (hasPendingResume()) {
+        processPendingResume();
+        continue;
+      }
 
       if (Top.State == FrameState::Exit) {
         assert((Top.Func.getReturnType()->isVoidTy() || !Top.RetVal.isNone()) &&

@@ -48,6 +48,7 @@ enum class FrameState {
 /// objects.
 struct Frame {
   Function &Func;
+  FrameID ID;
   Frame *LastFrame;
   CallBase *CallSite;
   ArrayRef<AnyValue> Args;
@@ -72,7 +73,7 @@ struct Frame {
   AnyValue CalleeRetVal;
   bool HasInaccessibleStackObjects = false;
 
-  LLVM_ABI Frame(Function &F, CallBase *CallSite, Frame *LastFrame,
+  LLVM_ABI Frame(Function &F, FrameID ID, CallBase *CallSite, Frame *LastFrame,
                  ArrayRef<AnyValue> Args, AnyValue &RetVal,
                  const TargetLibraryInfoImpl &TLIImpl);
 };
@@ -90,14 +91,24 @@ class ExecutorBase {
   friend class DiagnosticReporter;
 
 protected:
+  struct PendingResume {
+    FrameID Target;
+    CallBase *Call;
+    Function *Callee;
+    AnyValue RetVal;
+  };
+
   Context &Ctx;
   EventHandler &Handler;
   Frame *CurrentFrame = nullptr;
   std::optional<ProgramExitInfo> ExitInfo;
+  std::optional<PendingResume> PendingResumeRequest;
 
   ExecutorBase(Context &C, EventHandler &H)
       : Ctx(C), Handler(H), ExitInfo(std::nullopt) {}
   ~ExecutorBase() = default;
+
+  bool hasPendingResume() const { return PendingResumeRequest.has_value(); }
 
 private:
   LLVM_ABI void reportImmediateUBString(StringRef Msg);
@@ -133,6 +144,36 @@ public:
   LLVM_ABI std::optional<std::string> readCString(const Pointer &Ptr);
 
   Context &getContext() const { return Ctx; }
+
+  /// Return the stable ID of the currently executing frame.
+  ///
+  /// The ID remains meaningful after the callback returns, as long as the
+  /// frame is still live. The ID can be stored by an embedder and passed back
+  /// to resumeAfterCall().
+  LLVM_ABI FrameID getCurrentFrameID() const;
+
+  /// Make \p Call return \p RetVal in frame \p Target and resume execution at
+  /// the call's continuation. All frames above \p Target are unwound.
+  ///
+  /// The transfer is scheduled and completes at the next interpreter safe
+  /// point, after the current callback returns. Must be called from
+  /// EventHandler::onExternalCall for a call executing in \p Target or one of
+  /// its descendants. The external call whose callback is running is
+  /// abandoned and does not return through the normal path.
+  ///
+  /// \p Callee is the function resolved for \p Call at capture time. It is
+  /// required for indirect calls, where CallBase::getCalledFunction() is null.
+  ///
+  /// The caller must ensure that \p Target is live and is the current frame or
+  /// an ancestor, \p Call belongs to \p Target, \p Callee matches \p Call,
+  /// neither is noreturn, \p Call is not a callbr, and \p RetVal is compatible
+  /// with the call's return type. Violating these preconditions is a
+  /// programming error and asserts.
+  LLVM_ABI void resumeAfterCall(FrameID Target, CallBase &Call,
+                                Function &Callee, AnyValue RetVal);
+
+  /// Return true if \p ID names a live frame in the current call stack.
+  LLVM_ABI bool isFrameLive(FrameID ID) const;
 
   LLVM_ABI void requestProgramExit(ProgramExitInfo::ProgramExitKind Kind,
                                    uint64_t ExitCode = 0);
